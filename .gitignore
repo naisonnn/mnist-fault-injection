@@ -6,7 +6,7 @@
 /checkpoints/
 __pycache__/
 *.egg-info/
-/src/presentation/manim/media
+/src/presentation/manim/media/
 
 # Dateien
 *.pyc
