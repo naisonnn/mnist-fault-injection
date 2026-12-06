@@ -5,6 +5,7 @@ dependencies = [
 "torch",
 "torchvision",
 "pytorchfi",
+"pandas",
 ]
 
 [tool.setuptools]
