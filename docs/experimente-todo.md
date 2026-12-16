@@ -39,7 +39,7 @@ Injizierter Wert: zufällig aus `[min_val, max_val]` der jeweiligen Schicht.
 | Linear-Hidden | MLP  | ✓                    | ✓                            |
 | conv1         | CNN  | ✓                    | ✓                            |
 | conv2         | CNN  | ✓                    | ✓                            |
-| pool          | CNN  | ✓                    | ✓                            |
+| pool1         | CNN  | ✓                    | ✓                            |
 
 ---
 
