@@ -7,8 +7,10 @@ from difflib import get_close_matches
 from pathlib import Path
 
 MODEL_NAMES = ("cnn", "mlp")
-METHOD_NAMES = ("activation_overwrite",)
-POSITION_FIELDS = ("channel", "row", "column", "neuron")
+METHOD_NAMES = ("activation_overwrite", "weight_bitflip")
+ACTIVATION_FIELDS = ("channel", "row", "column", "neuron")
+CONV_WEIGHT_FIELDS = ("out_channel", "in_channel", "kernel_row", "kernel_column")
+LINEAR_WEIGHT_FIELDS = ("out_feature", "in_feature")
 
 
 @dataclass(frozen=True)
@@ -19,7 +21,8 @@ class ExperimentConfig:
     split_seed: int | None
     method: str
     layer: str
-    value: float
+    value: float | None     # für Aktivierungsinjektionen
+    bit_index: int | None   # für Gewichts-Bitflip-Injektionen
     positions: tuple[dict[str, int], ...]
 
 
@@ -78,32 +81,65 @@ def read_config(path, project_root):
         raise ValueError("checkpoint: Erwartet wird ein nicht leerer Dateipfad.")
 
     injection = raw["injection"]
-    check_fields(injection, "injection", ("method", "layer", "value", "positions"))
+    common_fields = ("method", "layer", "positions")
+    check_fields(injection, "injection", common_fields, ("value", "bit_index"))
+
     method = choice(injection["method"], "injection.method", METHOD_NAMES)
     layer = injection["layer"]
     if not isinstance(layer, str) or not layer.strip():
         raise ValueError("injection.layer: Erwartet wird ein Schichtname, z. B. 'conv1'.")
 
-    value = injection["value"]
-    try:
-        value = float(value) if type(value) in (int, float) else math.nan
-    except OverflowError:
-        value = math.inf
-    if not math.isfinite(value):
-        raise ValueError("injection.value: Erwartet wird eine endliche Zahl.")
+    value = None
+    bit_index = None
+
+    if method == "activation_overwrite":
+        check_fields(injection, "injection", (*common_fields, "value"))
+        raw_value = injection["value"]
+
+        try:
+            value = float(raw_value) if type(raw_value) in (int, float) else math.nan
+        except OverflowError:
+            value = math.inf
+
+        if not math.isfinite(value):
+            raise ValueError("injection.value: Erwartet wird eine endliche Zahl.")
+
+        position_fields = ACTIVATION_FIELDS
+    else:
+        check_fields(injection, "injection", (*common_fields, "bit_index"))
+        bit_index = injection["bit_index"]
+
+        if type(bit_index) is not int or not 0 <= bit_index <= 31:
+            raise ValueError(
+                "injection.bit_index: Erwartet wird eine Ganzzahl von 0 bis 31 (Float32)."
+            )
+
+        position_fields = CONV_WEIGHT_FIELDS + LINEAR_WEIGHT_FIELDS
 
     positions = injection["positions"]
     if not isinstance(positions, list) or not positions:
         raise ValueError("injection.positions: Erwartet wird eine nicht leere Liste.")
+
     for index, position in enumerate(positions, start=1):
         position_path = f"injection.positions (Eintrag {index})"
-        check_fields(position, position_path, (), POSITION_FIELDS)
+        check_fields(position, position_path, (), position_fields)
+
         for field, coordinate in position.items():
             if type(coordinate) is not int or coordinate < 0:
-                raise ValueError(f"{position_path}.{field}: Erwartet wird eine nicht negative Ganzzahl.")
+                raise ValueError(
+                    f"{position_path}.{field}: Erwartet wird eine nicht negative Ganzzahl."
+                )
 
     return ExperimentConfig(
-        model, project_root / checkpoint, dataset, seed, method, layer, value, tuple(positions)
+        model=model,
+        checkpoint=project_root / checkpoint,
+        dataset=dataset,
+        split_seed=seed,
+        method=method,
+        layer=layer,
+        value=value,
+        bit_index=bit_index,
+        positions=tuple(positions),
     )
 
 

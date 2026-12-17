@@ -46,7 +46,16 @@ def result_row(config, target, coordinates, result, batch_index):
         "row": position.get("row"),
         "column": position.get("column"),
         "neuron": position.get("neuron"),
+        "out_channel": position.get("out_channel"),
+        "in_channel": position.get("in_channel"),
+        "kernel_row": position.get("kernel_row"),
+        "kernel_column": position.get("kernel_column"),
+        "out_feature": position.get("out_feature"),
+        "in_feature": position.get("in_feature"),
         "injected_value": config.value,
+        "bit_index": config.bit_index,
+        "weight_bits_before": result.get("weight_bits_before"),
+        "weight_bits_after": result.get("weight_bits_after"),
         "samples": result["total"],
         "accuracy_without_pct": round(100 * result["accuracy"], 8),
         "accuracy_with_pct": round(100 * result["faulty_accuracy"], 8),
@@ -58,10 +67,35 @@ def result_row(config, target, coordinates, result, batch_index):
         ),
         "invalid_reference": result["invalid_reference"],
         "invalid_faulty": result["invalid_faulty"],
+        "injections_attempted": result["injections_attempted"],
         "verified_injections": result["verified_injections"],
         "unchanged_targets": result["unchanged_targets"],
         "passed": result["passed"],
     }
+
+
+def prepare_method(config, device):
+    """Liefert vorbereitetes Injektionsziel, die passende Auswertungsfunktion und den
+    Batch-Index für die Ausgabedatei (.csv)."""
+    common = (config.model, config.checkpoint, device, config.layer)
+
+    if config.method == "activation_overwrite":
+        from src.fault_injection.activation_overwrite import (
+            BATCH_INDEX,
+            evaluate_activation_overwrite,
+            prepare_activation_target,
+        )
+
+        target = prepare_activation_target(*common, config.value)
+        return target, evaluate_activation_overwrite, BATCH_INDEX
+
+    from src.fault_injection.weight_bitflip import (
+        evaluate_weight_bitflip,
+        prepare_weight_target,
+    )
+
+    target = prepare_weight_target(*common, config.bit_index)
+    return target, evaluate_weight_bitflip, None
 
 
 def main(argv=None):
@@ -89,17 +123,9 @@ def main(argv=None):
     # Syntaxfehler und unbekannte Felder melden, bevor PyTorch geladen wird.
     import torch
 
-    from src.fault_injection.activation_overwrite import (
-        BATCH_INDEX,
-        evaluate_activation_overwrite,
-        prepare_activation_target,
-    )
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
-        target = prepare_activation_target(
-            config.model, config.checkpoint, device, config.layer, config.value
-        )
+        target, evaluate, batch_index = prepare_method(config, device)
         # Auch den letzten Listeneintrag prüfen, bevor der erste Versuch läuft.
         positions = resolve_positions(config.positions, target.axis_sizes, config.layer)
         if args.check_config:
@@ -112,8 +138,8 @@ def main(argv=None):
     print(f"Datensatz: {config.dataset} | Bilder: {len(dataset)} | Gerät: {device}")
     rows = []
     for coordinates in positions:
-        result = evaluate_activation_overwrite(target, dataset, coordinates)
-        rows.append(result_row(config, target, coordinates, result, BATCH_INDEX))
+        result = evaluate(target, dataset, coordinates)
+        rows.append(result_row(config, target, coordinates, result, batch_index))
 
     # Erst nach der Auswertung schreiben. Modus "x" schützt vorhandene Dateien.
     try:

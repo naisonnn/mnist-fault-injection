@@ -38,9 +38,25 @@ class ExperimentConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Batch ist fest"):
             self.parse()
 
-    def test_weight_bitflip_is_rejected(self):
-        self.config["injection"]["method"] = "weight_bitflip"
-        with self.assertRaisesRegex(ValueError, "injection.method.*Erlaubt: activation_overwrite"):
+    def test_unknown_method_shows_supported_options(self):
+        self.config["injection"]["method"] = "weight_bitlfip"
+
+        with self.assertRaisesRegex(
+            ValueError, "injection.method.*Meintest du 'weight_bitflip'"
+        ):
+            self.parse()
+
+    def test_invalid_bit_index_reports_float32_bounds(self):
+        self.config["injection"] = {
+            "method": "weight_bitflip",
+            "layer": "conv1",
+            "bit_index": 32,
+            "positions": [
+                {"out_channel": 0, "in_channel": 0, "kernel_row": 0, "kernel_column": 0}
+            ],
+        }
+
+        with self.assertRaisesRegex(ValueError, "injection.bit_index.*0 bis 31"):
             self.parse()
 
     def test_malformed_json_reports_line_and_column(self):

@@ -11,7 +11,7 @@ import torch
 from torch.utils.data import TensorDataset
 
 from src.fault_injection import run_experiments
-from src.fault_injection.activation_overwrite import MODEL_CLASSES
+from src.fault_injection.evaluation import MODEL_CLASSES
 
 
 class ActivationOverwriteTests(unittest.TestCase):

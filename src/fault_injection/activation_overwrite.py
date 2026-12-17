@@ -1,23 +1,20 @@
 """Aktivierungsfehler mit PyTorchFI"""
 
 from dataclasses import dataclass
-from pathlib import Path
-from pickle import UnpicklingError
 
 import torch
 from pytorchfi.core import fault_injection
 from torch import nn
-from torch.utils.data import DataLoader
 
-from src.fault_injection.experiment_config import suggestion
-from src.model.cnn import MNIST_CNN
-from src.model.mlp import MNIST_MLP
+from src.fault_injection.evaluation import (
+    BATCH_SIZE,
+    evaluate_predictions,
+    load_model,
+    resolve_layer,
+)
 
-MODEL_CLASSES = {"cnn": MNIST_CNN, "mlp": MNIST_MLP}
 BATCH_INDEX = 0
-BATCH_SIZE = 1
 IMAGE_SHAPE = (1, 28, 28)
-
 
 @dataclass
 class ActivationTarget:
@@ -32,33 +29,10 @@ class ActivationTarget:
 
 def prepare_activation_target(model_name, checkpoint_path, device, layer_name, value):
     """Checkpoint laden und die gewählte Schicht einmal mit einem Dummybild prüfen."""
-    model = MODEL_CLASSES[model_name]().to(device)
-    modules = dict(model.named_modules())
-    allowed_layers = {
-        name: module for name, module in modules.items()
-        if name and isinstance(module, (nn.Conv2d, nn.Linear)) and not list(module.children())
-    }
-    if layer_name not in allowed_layers:
-        hint = suggestion(layer_name, allowed_layers)
-        raise ValueError(
-            f"injection.layer: '{layer_name}' ist für '{model_name}' keine unterstützte Schicht."
-            f"{hint} Erlaubt: {', '.join(allowed_layers)}."
-        )
+    model = load_model(model_name, checkpoint_path, device)
+    allowed_layers = resolve_layer(model, model_name, layer_name, (nn.Conv2d, nn.Linear))
     layer = allowed_layers[layer_name]
     kind = nn.Conv2d if isinstance(layer, nn.Conv2d) else nn.Linear
-
-    checkpoint_path = Path(checkpoint_path)
-    if not checkpoint_path.is_file():
-        raise ValueError(f"checkpoint: Datei nicht gefunden: {checkpoint_path}")
-    try:
-        checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=True)
-        model.load_state_dict(checkpoint["model_state_dict"])
-    except (OSError, EOFError, KeyError, TypeError, RuntimeError, UnpicklingError) as error:
-        raise ValueError(
-            f"checkpoint: '{checkpoint_path}' passt nicht zu '{model_name}' "
-            f"oder konnte nicht geladen werden: {error}"
-        ) from error
-    model.eval()
 
     # Float32 kann z. B. 0.1 nur gerundet speichern. Mit dem gespeicherten
     # Wert vergleichen, damit ein korrektes Überschreiben als solches zählt.
@@ -102,18 +76,19 @@ def evaluate_activation_overwrite(target, dataset, coordinates):
     """Einen Versuch ausführen: dieselben Koordinaten für jedes Bild."""
     model, injector = target.model, target.injector
     layer_name, device, value = target.layer_name, target.device, target.value
-    total = len(dataset)
-    if total == 0:
-        raise ValueError("Der Auswertungsdatensatz ist leer.")
 
     position = (BATCH_INDEX, *coordinates)
     print(f"\n=== {layer_name} | Position {position} | Zielwert {value:g} ===")
+
     feature_index = coordinates[0]
     row, column = coordinates[1:] if len(coordinates) == 3 else (None, None)
-    # Jeder Aufruf erzeugt ein neues Fehlermodell aus demselben Referenzmodell.
     faulty_model = injector.declare_neuron_fi(
-        layer_num=[target.layer_index], batch=[BATCH_INDEX],
-        dim1=[feature_index], dim2=[row], dim3=[column], value=[value],
+        layer_num=[target.layer_index],
+        batch=[BATCH_INDEX],
+        dim1=[feature_index],
+        dim2=[row],
+        dim3=[column],
+        value=[value],
     )
 
     activations = []
@@ -121,103 +96,64 @@ def evaluate_activation_overwrite(target, dataset, coordinates):
     def record_activation(module, inputs, output):
         activations.append(output.detach().clone())
 
-    # Beim Fehlermodell läuft der Beobachter nach dem Injektions-Hook
-    reference_handle = model.get_submodule(layer_name).register_forward_hook(record_activation)
-    faulty_handle = faulty_model.get_submodule(layer_name).register_forward_hook(record_activation)
+    reference_handle = model.get_submodule(layer_name).register_forward_hook(
+        record_activation
+    )
+    faulty_handle = faulty_model.get_submodule(layer_name).register_forward_hook(
+        record_activation
+    )
 
-    # batch_size=1: Die Injektion bei batch=[0] trifft jedes ausgewertete Bild.
-    data_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
-    correct_reference = correct_faulty = 0
-    invalid_reference = invalid_faulty = 0
-    valid_pairs = changed_predictions = new_errors = 0
-    verified_injections = unchanged_targets = 0
+    verified_injections = unchanged_targets = seen = 0
+
+    def faulty_forward(images):
+        nonlocal verified_injections, unchanged_targets, seen
+
+        injector.reset_current_layer()
+        logits = faulty_model(images)
+
+        reference_activation, faulty_activation = activations
+        activations.clear()
+
+        before = reference_activation[position].item()
+        after = faulty_activation[position].item()
+
+        # Zwei NaNs an derselben Stelle gelten hier nicht als Änderung.
+        different = (reference_activation != faulty_activation) & ~(
+            reference_activation.isnan() & faulty_activation.isnan()
+        )
+        changed = different.sum().item()
+
+        # Wenn der Zielwert schon vorhanden war, erwarten wir keine Änderung.
+        if after == value and changed == int(before != value):
+            verified_injections += int(before != value)
+            unchanged_targets += int(before == value)
+
+        if seen == 0:
+            print(f"Erstes Bild: Wert vorher {before}, nachher {after}")
+            print(f"Erstes Bild: geänderte Aktivierungswerte {changed}")
+        seen += 1
+
+        return logits
 
     try:
-        with torch.no_grad():
-            for count, (images, labels) in enumerate(data_loader, start=1):
-                images = images.to(device)
-                label = labels.item()
-                # Nur die Aktivierungen des aktuellen Bildes aufbewahren.
-                activations.clear()
-
-                reference_logits = model(images)
-                injector.reset_current_layer()  # Vor JEDEM Fehlerlauf zurücksetzen.
-                faulty_logits = faulty_model(images)
-
-                reference_activation, faulty_activation = activations
-                before = reference_activation[position].item()
-                after = faulty_activation[position].item()
-                different = (reference_activation != faulty_activation) & ~(
-                    reference_activation.isnan() & faulty_activation.isnan()
-                )
-                changed = different.sum().item()
-                # Ein Wert, der schon dem Zielwert gleicht, bleibt unverändert.
-                # Das ist ein gültiger Sonderfall, aber keine beobachtete Änderung.
-                if after == value and changed == int(before != value):
-                    verified_injections += int(before != value)
-                    unchanged_targets += int(before == value)
-
-                if count == 1:
-                    print(f"Erstes Bild: Wert vorher {before}, nachher {after}")
-                    print(f"Erstes Bild: geänderte Aktivierungswerte {changed}")
-
-                # NaN/Inf dürfen nicht als gewöhnliche Vorhersage gezählt werden.
-                reference_valid = torch.isfinite(reference_logits).all().item()
-                faulty_valid = torch.isfinite(faulty_logits).all().item()
-                reference_number = faulty_number = None
-                if reference_valid:
-                    reference_number = reference_logits.argmax(dim=1).item()
-                    correct_reference += int(reference_number == label)
-                else:
-                    invalid_reference += 1
-
-                if faulty_valid:
-                    faulty_number = faulty_logits.argmax(dim=1).item()
-                    correct_faulty += int(faulty_number == label)
-                else:
-                    invalid_faulty += 1
-
-                if reference_valid and faulty_valid:
-                    valid_pairs += 1
-                    changed_predictions += int(reference_number != faulty_number)
-
-                # Unter den sauberen, korrekt erkannten Bildern zählen ungültige
-                # Fehlerläufe ebenfalls als neu entstandenes Erkennungsversagen.
-                if reference_valid and reference_number == label:
-                    new_errors += int(not faulty_valid or faulty_number != label)
-
-                if count % 1000 == 0:
-                    print(f"Ausgewertet: {count}/{total}")
+        metrics = evaluate_predictions(model, faulty_forward, dataset, device)
     finally:
         reference_handle.remove()
         faulty_handle.remove()
         injector.fi_reset()
 
-    # Ungültige Ausgaben zählen im Nenner der Gesamtgenauigkeit mit.
-    accuracy = correct_reference / total
-    faulty_accuracy = correct_faulty / total
+    total = metrics["total"]
     passed = verified_injections + unchanged_targets == total
-    print(f"Datensatzgröße: {total}")
-    print(f"Accuracy ohne Injektion: {accuracy:.2%}")
-    print(f"Accuracy mit Injektion: {faulty_accuracy:.2%}")
-    print(f"Genauigkeitsverlust: {(accuracy - faulty_accuracy) * 100:.2f} Prozentpunkte")
-    print(f"Ungültige Ausgaben ohne/mit Injektion: {invalid_reference}/{invalid_faulty}")
-    print(f"Geänderte Vorhersagen bei gültigen Paaren: {changed_predictions}/{valid_pairs}")
-    print(f"Neu entstandene Erkennungsfehler (inkl. ungültig): {new_errors}/{correct_reference}")
+
     print(f"Nachgewiesene Aktivierungsinjektionen: {verified_injections}/{total}")
     if unchanged_targets:
         print(f"Zielwert bereits vorhanden: {unchanged_targets}/{total}")
     print("Injektionstest: " + ("bestanden" if passed else "fehlgeschlagen"))
+
     return {
+        **metrics,
         "passed": passed,
-        "total": total,
-        "accuracy": accuracy,
-        "faulty_accuracy": faulty_accuracy,
-        "invalid_reference": invalid_reference,
-        "invalid_faulty": invalid_faulty,
-        "valid_pairs": valid_pairs,
-        "changed_predictions": changed_predictions,
-        "new_errors": new_errors,
+        "injections_attempted": total,
         "verified_injections": verified_injections,
         "unchanged_targets": unchanged_targets,
     }
