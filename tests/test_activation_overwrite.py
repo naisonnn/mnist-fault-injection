@@ -17,6 +17,8 @@ from src.fault_injection.activation_overwrite import (
     CALIBRATION_BATCH_SIZE,
     measure_activation_range,
     sample_activation_value,
+    evaluate_activation_group,
+    prepare_activation_target,
 )
 
 
@@ -298,6 +300,88 @@ class ActivationOverwriteTests(unittest.TestCase):
             rows[0]["injected_value"],
             rows[1]["injected_value"],
         )
+
+    def test_mlp_activation_group_and_independent_trials(self):
+        self.configure(
+            "mlp",
+            "classifier",
+            2.0,
+            [{"neuron": 9}],
+        )
+
+        # Neuron 9 besitzt bereits den vorgesehenen Injektionswert.
+        checkpoint_path = self.root / "model.pt"
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+
+        checkpoint["model_state_dict"]["classifier.bias"][9] = 2.0
+
+        torch.save(checkpoint, checkpoint_path)
+
+        target = prepare_activation_target(
+            "mlp",
+            checkpoint_path,
+            torch.device("cpu"),
+            "classifier",
+            2.0,
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            first = evaluate_activation_group(
+                target,
+                self.dataset,
+                [(8,), (9,)],
+            )
+
+            second = evaluate_activation_group(
+                target,
+                self.dataset,
+                [(9,)],
+            )
+
+        # Zwei Positionen und zwei Bilder.
+        self.assertTrue(first["passed"])
+        self.assertEqual(first["injections_attempted"], 4)
+        self.assertEqual(first["verified_injections"], 2)
+        self.assertEqual(first["unchanged_targets"], 2)
+        self.assertEqual(first["changed_predictions"], 2)
+
+        # Der zweite Versuch darf den ersten Fehler nicht übernehmen.
+        self.assertTrue(second["passed"])
+        self.assertEqual(second["injections_attempted"], 2)
+        self.assertEqual(second["verified_injections"], 0)
+        self.assertEqual(second["unchanged_targets"], 2)
+        self.assertEqual(second["changed_predictions"], 0)
+
+    def test_pool1_activation_group(self):
+        self.configure(
+            "cnn",
+            "pool1",
+            0.5,
+            [{"channel": 0, "row": 0, "column": 0}],
+        )
+
+        target = prepare_activation_target(
+            "cnn",
+            self.root / "model.pt",
+            torch.device("cpu"),
+            "pool1",
+            0.5,
+        )
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = evaluate_activation_group(
+                target,
+                self.dataset,
+                [
+                    (0, 0, 0),
+                    (7, 13, 13),
+                ],
+            )
+
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["injections_attempted"], 4)
+        self.assertEqual(result["verified_injections"], 4)
+        self.assertEqual(result["unchanged_targets"], 0)
 
 
 if __name__ == "__main__":

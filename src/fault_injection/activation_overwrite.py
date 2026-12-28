@@ -267,40 +267,118 @@ def calibrate_activation_target(target, dataset, seed):
 
 
 def evaluate_activation_overwrite(target, dataset, coordinates):
-    """Einen Versuch ausführen: dieselben Koordinaten für jedes Bild."""
-    model, injector = target.model, target.injector
-    layer_name, device, value = target.layer_name, target.device, target.value
-    if value is None:
-        raise ValueError("Der Injektionswert wurde noch nicht festgelegt.")
+    """Führt einen Versuch mit genau einer Injektionsposition aus."""
 
-    position = (BATCH_INDEX, *coordinates)
-    print(f"\n=== {layer_name} | Position {position} | Zielwert {value:g} ===")
-
-    feature_index = coordinates[0]
-    row, column = coordinates[1:] if len(coordinates) == 3 else (None, None)
-    faulty_model = injector.declare_neuron_fi(
-        layer_num=[target.layer_index],
-        batch=[BATCH_INDEX],
-        dim1=[feature_index],
-        dim2=[row],
-        dim3=[column],
-        value=[value],
+    return evaluate_activation_group(
+        target,
+        dataset,
+        (coordinates,),
     )
 
+
+def evaluate_activation_group(target, dataset, coordinate_group):
+    """Führt einen Versuch mit mehreren gleichzeitigen Injektionen aus."""
+
+    model, injector = target.model, target.injector
+    layer_name = target.layer_name
+    device = target.device
+    value = target.value
+
+    if value is None:
+        raise ValueError(
+            "Der Injektionswert wurde noch nicht festgelegt."
+        )
+
+    # === Injektionspositionen vorbereiten ===
+    coordinates = tuple(
+        tuple(position) for position in coordinate_group
+    )
+
+    injection_count = len(coordinates)
+
+    if injection_count == 0:
+        raise ValueError("Die Injektionsgruppe ist leer.")
+
+    # Dieselbe Position darf pro Versuch nur einmal vorkommen.
+    if len(set(coordinates)) != injection_count:
+        raise ValueError(
+            "Doppelte Position innerhalb einer Injektionsgruppe."
+        )
+
+    # Alle Positionen gegen die tatsächliche Tensorform prüfen.
+    axis_sizes = tuple(target.axis_sizes.values())
+
+    for position in coordinates:
+        if len(position) != len(axis_sizes):
+            raise ValueError(f"Ungültige Dimensionen: {position}")
+
+        if any(
+            type(index) is not int or not 0 <= index < size
+            for index, size in zip(position, axis_sizes)
+        ):
+            raise ValueError(f"Ungültige Injektionsposition: {position}")
+
+    # Batch-Index für alle Positionen ergänzen.
+    positions = [
+        (BATCH_INDEX, *position)
+        for position in coordinates
+    ]
+
+    print(
+        f"\n=== {layer_name} | "
+        f"{injection_count} Injektionspositionen | "
+        f"Zielwert {value:g} ==="
+    )
+
+    # === PyTorchFI-Parameter vorbereiten ===
+    dim1 = [position[0] for position in coordinates]
+
+    if len(axis_sizes) == 3:
+        # Faltungs- und Pooling-Schichten
+        dim2 = [position[1] for position in coordinates]
+        dim3 = [position[2] for position in coordinates]
+    else:
+        # Lineare Schichten
+        dim2 = [None] * injection_count
+        dim3 = [None] * injection_count
+
+    # === Fehlermodell erstellen ===
+    faulty_model = injector.declare_neuron_fi(
+        layer_num=[target.layer_index] * injection_count,
+        batch=[BATCH_INDEX] * injection_count,
+        dim1=dim1,
+        dim2=dim2,
+        dim3=dim3,
+        value=[value] * injection_count,
+    )
+
+    # Tensorindizes zum gemeinsamen Auslesen aller Zielpositionen.
+    index_tensors = tuple(
+        torch.tensor(axis, dtype=torch.long, device=device)
+        for axis in zip(*positions)
+    )
+
+    # === Aktivierungen aufzeichnen ===
     activations = []
 
     def record_activation(module, inputs, output):
         activations.append(output.detach().clone())
 
-    reference_handle = model.get_submodule(layer_name).register_forward_hook(
-        record_activation
-    )
-    faulty_handle = faulty_model.get_submodule(layer_name).register_forward_hook(
-        record_activation
+    reference_handle = (
+        model.get_submodule(layer_name)
+        .register_forward_hook(record_activation)
     )
 
-    verified_injections = unchanged_targets = seen = 0
+    faulty_handle = (
+        faulty_model.get_submodule(layer_name)
+        .register_forward_hook(record_activation)
+    )
 
+    verified_injections = 0
+    unchanged_targets = 0
+    seen = 0
+
+    # === Fehlerhaften Forward-Pass ausführen und überprüfen ===
     def faulty_forward(images):
         nonlocal verified_injections, unchanged_targets, seen
 
@@ -310,46 +388,81 @@ def evaluate_activation_overwrite(target, dataset, coordinates):
         reference_activation, faulty_activation = activations
         activations.clear()
 
-        before = reference_activation[position].item()
-        after = faulty_activation[position].item()
+        # Alle ausgewählten Aktivierungswerte auslesen.
+        before = reference_activation[index_tensors]
+        after = faulty_activation[index_tensors]
 
-        # Zwei NaNs an derselben Stelle gelten hier nicht als Änderung.
-        different = (reference_activation != faulty_activation) & ~(
-            reference_activation.isnan() & faulty_activation.isnan()
+        # Änderungen im gesamten Aktivierungstensor ermitteln.
+        different = (
+            (reference_activation != faulty_activation)
+            & ~(
+                reference_activation.isnan()
+                & faulty_activation.isnan()
+            )
         )
+
         changed = different.sum().item()
 
-        # Wenn der Zielwert schon vorhanden war, erwarten wir keine Änderung.
-        if after == value and changed == int(before != value):
-            verified_injections += int(before != value)
-            unchanged_targets += int(before == value)
+        # Werte, die sich tatsächlich ändern müssten.
+        expected_changes = (before != value).sum().item()
 
+        # Prüfen, ob alle Zielpositionen den richtigen Wert besitzen.
+        targets_correct = (after == value).all().item()
+
+        # Es dürfen keine weiteren Aktivierungen verändert werden.
+        if targets_correct and changed == expected_changes:
+            verified_injections += expected_changes
+            unchanged_targets += injection_count - expected_changes
+
+        # Beispielausgabe für das erste Bild.
         if seen == 0:
-            print(f"Erstes Bild: Wert vorher {before}, nachher {after}")
-            print(f"Erstes Bild: geänderte Aktivierungswerte {changed}")
+            print(f"Erstes Bild, Beispielwerte vorher: {before[:3].tolist()}")
+            print(f"Erstes Bild, Beispielwerte nachher: {after[:3].tolist()}")
+            print(f"Geänderte Aktivierungswerte: {changed}")
+
         seen += 1
 
         return logits
 
+    # === Gesamten Datensatz auswerten ===
     try:
-        metrics = evaluate_predictions(model, faulty_forward, dataset, device)
+        metrics = evaluate_predictions(
+            model,
+            faulty_forward,
+            dataset,
+            device,
+        )
     finally:
         reference_handle.remove()
         faulty_handle.remove()
         injector.fi_reset()
 
-    total = metrics["total"]
-    passed = verified_injections + unchanged_targets == total
+    # === Injektionsstatistik ===
+    total_attempts = metrics["total"] * injection_count
 
-    print(f"Nachgewiesene Aktivierungsinjektionen: {verified_injections}/{total}")
-    if unchanged_targets:
-        print(f"Zielwert bereits vorhanden: {unchanged_targets}/{total}")
-    print("Injektionstest: " + ("bestanden" if passed else "fehlgeschlagen"))
+    passed = (
+        verified_injections + unchanged_targets == total_attempts
+    )
+
+    print(
+        f"Nachgewiesene Aktivierungsinjektionen: "
+        f"{verified_injections}/{total_attempts}"
+    )
+
+    print(
+        f"Zielwert bereits vorhanden: "
+        f"{unchanged_targets}/{total_attempts}"
+    )
+
+    print(
+        "Injektionstest: "
+        + ("bestanden" if passed else "fehlgeschlagen")
+    )
 
     return {
         **metrics,
         "passed": passed,
-        "injections_attempted": total,
+        "injections_attempted": total_attempts,
         "verified_injections": verified_injections,
         "unchanged_targets": unchanged_targets,
     }
