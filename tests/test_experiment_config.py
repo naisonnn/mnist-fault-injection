@@ -69,6 +69,44 @@ class ExperimentConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Eintrag 1.*row.*conv2.*0 bis 13"):
             resolve_positions(config.positions, {"channel": 16, "row": 14, "column": 14}, "conv2")
 
+    def test_random_value_mode_accepts_seed(self):
+        injection = self.config["injection"]
+
+        injection.pop("value")
+        injection.update(value_mode="random", seed=42)
+
+        config = self.parse()
+
+        self.assertEqual(config.value_mode, "random")
+        self.assertEqual(config.injection_seed, 42)
+        self.assertIsNone(config.value)
+
+
+    def test_random_value_mode_rejects_invalid_fields(self):
+        injection = self.config["injection"]
+
+        injection.pop("value")
+        injection["value_mode"] = "random"
+
+        # Fehlender Seed
+        with self.assertRaisesRegex(ValueError, "Pflichtfeld fehlt: seed"):
+            self.parse()
+
+        # Ungültiger Datentyp
+        injection["seed"] = True
+
+        with self.assertRaisesRegex(ValueError, "injection.seed"):
+            self.parse()
+
+        # Widersprüchliche Konfiguration
+        injection.update(seed=42, value=1000)
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "injection.value: Unbekanntes Feld",
+        ):
+            self.parse()
+
 
 if __name__ == "__main__":
     unittest.main()

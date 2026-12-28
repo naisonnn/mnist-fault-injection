@@ -24,6 +24,8 @@ class ExperimentConfig:
     value: float | None     # für Aktivierungsinjektionen
     bit_index: int | None   # für Gewichts-Bitflip-Injektionen
     positions: tuple[dict[str, int], ...]
+    value_mode: str | None = None
+    injection_seed: int | None = None
 
 
 def suggestion(value, allowed):
@@ -65,7 +67,13 @@ def read_config(path, project_root):
     except (OSError, UnicodeError) as error:
         raise ValueError(f"{path}: Konfiguration konnte nicht gelesen werden: {error}") from error
 
-    check_fields(raw, "config", ("model", "checkpoint", "dataset", "injection"), ("split_seed",))
+    check_fields(
+        raw,
+        "config",
+        ("model", "checkpoint", "dataset", "injection"),
+        ("split_seed",),
+    )
+
     model = choice(raw["model"], "model", MODEL_NAMES)
     dataset = choice(raw["dataset"], "dataset", ("validation", "test"))
 
@@ -82,41 +90,100 @@ def read_config(path, project_root):
 
     injection = raw["injection"]
     common_fields = ("method", "layer", "positions")
-    check_fields(injection, "injection", common_fields, ("value", "bit_index"))
+
+    check_fields(
+        injection,
+        "injection",
+        common_fields,
+        ("value", "bit_index", "value_mode", "seed"),
+    )
 
     method = choice(injection["method"], "injection.method", METHOD_NAMES)
     layer = injection["layer"]
+
     if not isinstance(layer, str) or not layer.strip():
         raise ValueError("injection.layer: Erwartet wird ein Schichtname, z. B. 'conv1'.")
 
-    value = None
-    bit_index = None
+    value = bit_index = value_mode = injection_seed = None
 
+    # === Aktivierungsinjektion ===
     if method == "activation_overwrite":
-        check_fields(injection, "injection", (*common_fields, "value"))
-        raw_value = injection["value"]
+        value_mode = choice(
+            injection.get("value_mode", "fixed"),
+            "injection.value_mode",
+            ("fixed", "random"),
+        )
 
-        try:
-            value = float(raw_value) if type(raw_value) in (int, float) else math.nan
-        except OverflowError:
-            value = math.inf
-
-        if not math.isfinite(value):
-            raise ValueError("injection.value: Erwartet wird eine endliche Zahl.")
-
-        position_fields = ACTIVATION_FIELDS
-    else:
-        check_fields(injection, "injection", (*common_fields, "bit_index"))
-        bit_index = injection["bit_index"]
-
-        if type(bit_index) is not int or not 0 <= bit_index <= 31:
-            raise ValueError(
-                "injection.bit_index: Erwartet wird eine Ganzzahl von 0 bis 31 (Float32)."
+        # Fester Injektionswert
+        if value_mode == "fixed":
+            check_fields(
+                injection,
+                "injection",
+                (*common_fields, "value"),
+                ("value_mode",),
             )
 
-        position_fields = CONV_WEIGHT_FIELDS + LINEAR_WEIGHT_FIELDS
+            raw_value = injection["value"]
 
+            try:
+                value = (
+                    float(raw_value)
+                    if type(raw_value) in (int, float)
+                    else math.nan
+                )
+            except OverflowError:
+                value = math.inf
+
+            if not math.isfinite(value):
+                raise ValueError(
+                    "injection.value: Erwartet wird eine endliche Zahl."
+                )
+
+        # Zufälliger Injektionswert
+        else:
+            check_fields(
+                injection,
+                "injection",
+                (*common_fields, "value_mode", "seed"),
+            )
+
+            injection_seed = injection["seed"]
+
+            if (
+                type(injection_seed) is not int
+                or not 0 <= injection_seed < 2**64
+            ):
+                raise ValueError(
+                    "injection.seed: Erwartet wird eine Ganzzahl "
+                    "von 0 bis 2**64 - 1."
+                )
+
+        position_fields = ACTIVATION_FIELDS
+
+    # === Gewichts-Bitflip-Injektion ===
+    else:
+        check_fields(
+            injection,
+            "injection",
+            (*common_fields, "bit_index"),
+        )
+
+        bit_index = injection["bit_index"]
+
+        if type(bit_index) is not int or not 0 <= bit_index < 32:
+            raise ValueError(
+                "injection.bit_index: Erwartet wird für float32 "
+                "eine Ganzzahl von 0 bis 31."
+            )
+
+        position_fields = (
+            *CONV_WEIGHT_FIELDS,
+            *LINEAR_WEIGHT_FIELDS,
+        )
+
+    # === Positionsprüfung ===
     positions = injection["positions"]
+
     if not isinstance(positions, list) or not positions:
         raise ValueError("injection.positions: Erwartet wird eine nicht leere Liste.")
 
@@ -131,15 +198,17 @@ def read_config(path, project_root):
                 )
 
     return ExperimentConfig(
-        model=model,
-        checkpoint=project_root / checkpoint,
-        dataset=dataset,
-        split_seed=seed,
-        method=method,
-        layer=layer,
-        value=value,
-        bit_index=bit_index,
-        positions=tuple(positions),
+        model,
+        project_root / checkpoint,
+        dataset,
+        seed,
+        method,
+        layer,
+        value,
+        bit_index,
+        tuple(positions),
+        value_mode,
+        injection_seed,
     )
 
 

@@ -1,10 +1,14 @@
 """Aktivierungsfehler mit PyTorchFI"""
 
+import math
+import random
+
 from dataclasses import dataclass
 
 import torch
 from pytorchfi.core import fault_injection
 from torch import nn
+from torch.utils.data import DataLoader
 
 from src.fault_injection.evaluation import (
     BATCH_SIZE,
@@ -16,6 +20,8 @@ from src.fault_injection.evaluation import (
 BATCH_INDEX = 0
 IMAGE_SHAPE = (1, 28, 28)
 
+CALIBRATION_BATCH_SIZE = 128    # für Ermittlung des Wertebereichs
+
 @dataclass
 class ActivationTarget:
     model: nn.Module
@@ -23,59 +29,249 @@ class ActivationTarget:
     layer_name: str
     layer_index: int
     axis_sizes: dict[str, int]
-    value: float
+    value: float | None
     device: torch.device
+    activation_dtype: torch.dtype       # Datentyp der Aktvierung, bei uns ein float
+    min_value: float | None = None      # kleinster beobachteter Aktivierungswert
+    max_value: float | None = None      # größter beobachteter Aktivierungswert
 
 
 def prepare_activation_target(model_name, checkpoint_path, device, layer_name, value):
-    """Checkpoint laden und die gewählte Schicht einmal mit einem Dummybild prüfen."""
+    """Checkpoint laden und die gewählte Schicht mit einem Dummybild prüfen."""
+
     model = load_model(model_name, checkpoint_path, device)
-    allowed_layers = resolve_layer(model, model_name, layer_name, (nn.Conv2d, nn.Linear))
+
+    # Unterstützte Schichttypen für Aktivierungsinjektionen
+    allowed_layers = resolve_layer(
+        model,
+        model_name,
+        layer_name,
+        (nn.Conv2d, nn.Linear, nn.MaxPool2d),
+    )
+
     layer = allowed_layers[layer_name]
-    kind = nn.Conv2d if isinstance(layer, nn.Conv2d) else nn.Linear
 
-    # Float32 kann z. B. 0.1 nur gerundet speichern. Mit dem gespeicherten
-    # Wert vergleichen, damit ein korrektes Überschreiben als solches zählt.
-    if not -torch.finfo(layer.weight.dtype).max <= value <= torch.finfo(layer.weight.dtype).max:
-        raise ValueError(f"injection.value: {value} liegt außerhalb des Zahlenbereichs der Schicht.")
-    value = layer.weight.new_tensor(value).item()
+    # === Zu untersuchende Schichten festlegen ===
+    if isinstance(layer, nn.MaxPool2d):
+        # Pooling-Schichten besitzen keine Gewichte.
+        # Der Modus "all" ermöglicht deren Erfassung durch PyTorchFI.
+        layer_types = ["all"]
 
-    # PyTorchFI nummeriert nur Schichten des ausgewählten Typs, in der
-    # Reihenfolge des Forward-Passes. Die Namen kommen dagegen aus dem Modell.
+        # Alle Schichten ohne weitere Unterschichten erfassen.
+        profiled_layers = [
+            module
+            for module in model.modules()
+            if module is not model and not list(module.children())
+        ]
+
+    else:
+        # Für Faltungs- und lineare Schichten bleibt
+        # die bisherige Auswahl nach Schichttyp bestehen.
+        kind = nn.Conv2d if isinstance(layer, nn.Conv2d) else nn.Linear
+        layer_types = [kind]
+
+        profiled_layers = [
+            module
+            for module in allowed_layers.values()
+            if isinstance(module, kind)
+        ]
+
+    # === Ausführungsreihenfolge und Aktivierung erfassen ===
     order = []
+    target_outputs = []
 
-    def record_order(module, _inputs, _output):
+    def record_order(module, inputs, output):
         order.append(module)
+
+        if module is layer:
+            target_outputs.append(output.detach())
 
     hooks = [
         module.register_forward_hook(record_order)
-        for module in allowed_layers.values() if isinstance(module, kind)
+        for module in profiled_layers
     ]
+
     try:
         with torch.no_grad():
             injector = fault_injection(
-                model, batch_size=BATCH_SIZE, input_shape=list(IMAGE_SHAPE),
-                layer_types=[kind], use_cuda=device.type == "cuda",
+                model,
+                batch_size=BATCH_SIZE,
+                input_shape=list(IMAGE_SHAPE),
+                layer_types=layer_types,
+                use_cuda=device.type == "cuda",
             )
     finally:
         for hook in hooks:
             hook.remove()
 
-    indices = [index for index, module in enumerate(order) if module is layer]
+    # === PyTorchFI-Schichtindex bestimmen ===
+    indices = [
+        index
+        for index, module in enumerate(order)
+        if module is layer
+    ]
+
     if len(indices) != 1:
-        raise ValueError(f"injection.layer: '{layer_name}' muss im Forward genau einmal vorkommen.")
+        raise ValueError(
+            f"injection.layer: '{layer_name}' muss "
+            "im Forward genau einmal vorkommen."
+        )
+
     layer_index = indices[0]
+
+    # === Datentyp und Zahlenbereich prüfen ===
+    activation = target_outputs[0]
+    activation_dtype = activation.dtype
+
+    # Bei zufälliger Injektion wird der Wert erst später bestimmt.
+    if value is not None:
+        max_value = torch.finfo(activation_dtype).max
+
+        if not -max_value <= value <= max_value:
+            raise ValueError(
+                f"injection.value: {value} liegt außerhalb "
+                "des Zahlenbereichs der Schicht."
+            )
+
+        value = activation.new_tensor(value).item()
+
+    # === Dimensionen und deren Größen ermitteln ===
     shape = injector.get_layer_shape(layer_index)
-    axes = ("channel", "row", "column") if kind is nn.Conv2d else ("neuron",)
+
+    if isinstance(layer, nn.Linear):
+        axes = ("neuron",)
+    else:
+        axes = ("channel", "row", "column")
+
     if len(shape) != len(axes) + 1:
-        raise ValueError(f"injection.layer: '{layer_name}' hat eine unerwartete Ausgabeform: {tuple(shape)}.")
-    return ActivationTarget(model, injector, layer_name, layer_index, dict(zip(axes, shape[1:])), value, device)
+        raise ValueError(
+            f"injection.layer: '{layer_name}' hat eine "
+            f"unerwartete Ausgabeform: {tuple(shape)}."
+        )
+
+    return ActivationTarget(
+        model,
+        injector,
+        layer_name,
+        layer_index,
+        dict(zip(axes, shape[1:])),
+        value,
+        device,
+        activation_dtype,
+    )
+
+
+@torch.no_grad()
+def measure_activation_range(model, layer_name, dataset, device):
+    """Ermittelt den Wertebereich einer Schicht bei fehlerfreien Eingaben."""
+
+    if len(dataset) == 0:
+        raise ValueError("Der Kalibrierungsdatensatz ist leer.")
+
+    model.eval()
+    layer = model.get_submodule(layer_name)
+
+    # Initiale Grenzen, die durch die beobachteten Werte ersetzt werden.
+    min_value = float("inf")
+    max_value = float("-inf")
+
+    # === Forward-Hook zur Erfassung der Aktivierungswerte ===
+    def record_range(module, inputs, output):
+        nonlocal min_value, max_value
+
+        # Kleinsten und größten Wert der aktuellen Schichtausgabe ermitteln.
+        batch_min, batch_max = torch.aminmax(output)
+
+        batch_min = batch_min.item()
+        batch_max = batch_max.item()
+
+        # Ungültige Aktivierungswerte erkennen.
+        if not math.isfinite(batch_min) or not math.isfinite(batch_max):
+            raise ValueError(
+                f"Schicht '{layer_name}' enthält ungültige Aktivierungswerte."
+            )
+
+        # Globale Grenzen gegebenenfalls aktualisieren.
+        min_value = min(min_value, batch_min)
+        max_value = max(max_value, batch_max)
+
+    handle = layer.register_forward_hook(record_range)
+
+    # === Fehlerfreie Verarbeitung der Kalibrierungsdaten ===
+    data_loader = DataLoader(
+        dataset,
+        batch_size=CALIBRATION_BATCH_SIZE,
+        shuffle=False,
+    )
+
+    try:
+        for images, labels in data_loader:
+            images = images.to(device)
+            model(images)
+    finally:
+        handle.remove()
+
+    if not math.isfinite(min_value) or not math.isfinite(max_value):
+        raise ValueError(
+            f"Für Schicht '{layer_name}' wurden keine Aktivierungen erfasst."
+        )
+
+    return min_value, max_value
+
+
+def sample_activation_value(min_value, max_value, seed):
+    """Erzeugt einen reproduzierbaren Zufallswert aus dem Werteintervall."""
+
+    if (
+        not math.isfinite(min_value)
+        or not math.isfinite(max_value)
+        or min_value > max_value
+    ):
+        raise ValueError("Ungültiges Aktivierungsintervall.")
+
+    generator = random.Random(seed)
+
+    return generator.uniform(min_value, max_value)
+
+
+def calibrate_activation_target(target, dataset, seed):
+    """Ermittelt das Aktivierungsintervall und legt den Zielwert fest."""
+
+    # === Aktivierungsintervall bestimmen ===
+    target.min_value, target.max_value = measure_activation_range(
+        target.model,
+        target.layer_name,
+        dataset,
+        target.device,
+    )
+
+    # === Reproduzierbaren Zufallswert auswählen ===
+    sampled_value = sample_activation_value(
+        target.min_value,
+        target.max_value,
+        seed,
+    )
+
+    # Zufallswert in den tatsächlichen Aktivierungsdatentyp umwandeln.
+    target.value = torch.tensor(
+        sampled_value,
+        dtype=target.activation_dtype,
+    ).item()
+
+    # === Ausgabe ===
+    print(f"Kalibrierte Schicht: {target.layer_name}")
+    print(f"Minimum: {target.min_value}")
+    print(f"Maximum: {target.max_value}")
+    print(f"Injektions-Seed: {seed}")
+    print(f"Injektionswert: {target.value}")
 
 
 def evaluate_activation_overwrite(target, dataset, coordinates):
     """Einen Versuch ausführen: dieselben Koordinaten für jedes Bild."""
     model, injector = target.model, target.injector
     layer_name, device, value = target.layer_name, target.device, target.value
+    if value is None:
+        raise ValueError("Der Injektionswert wurde noch nicht festgelegt.")
 
     position = (BATCH_INDEX, *coordinates)
     print(f"\n=== {layer_name} | Position {position} | Zielwert {value:g} ===")

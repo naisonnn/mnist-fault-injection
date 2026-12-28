@@ -1,0 +1,17 @@
+{
+    "model": "cnn",
+    "checkpoint": "checkpoints/mnist_baseline.pt",
+    "dataset": "validation",
+    "split_seed": 42,
+    "injection": {
+        "method": "activation_overwrite",
+        "layer": "pool1",
+        "value_mode": "random",
+        "seed": 42,
+        "positions": [
+            {"channel": 0, "row": 0, "column": 0},
+            {"channel": 0, "row": 7, "column": 7},
+            {"channel": 0, "row": 13, "column": 13}
+        ]
+    }
+}

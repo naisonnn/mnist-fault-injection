@@ -3,11 +3,13 @@
 import argparse
 import csv
 from pathlib import Path
+from dataclasses import replace
 
 from src.fault_injection.experiment_config import read_config, resolve_positions
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+DEFAULT_CALIBRATION_SPLIT_SEED = 42
 
 def load_dataset(config, limit):
     import torch
@@ -31,7 +33,46 @@ def load_dataset(config, limit):
     return dataset
 
 
-def result_row(config, target, coordinates, result, batch_index):
+def prepare_random_activation(config, target):
+    """Kalibriert bei Bedarf den zufälligen Aktivierungswert."""
+
+    if config.value_mode != "random":
+        return None
+
+    from src.fault_injection.activation_overwrite import (
+        calibrate_activation_target,
+    )
+
+    # Für die Kalibrierung werden Validierungsdaten verwendet.
+    calibration_seed = (
+        config.split_seed
+        if config.split_seed is not None
+        else DEFAULT_CALIBRATION_SPLIT_SEED
+    )
+
+    calibration_config = replace(
+        config,
+        dataset="validation",
+        split_seed=calibration_seed,
+    )
+
+    # Die Kalibrierung verwendet immer sämtliche Validierungsbilder.
+    calibration_dataset = load_dataset(
+        calibration_config,
+        limit=None,
+    )
+
+    calibrate_activation_target(
+        target,
+        calibration_dataset,
+        config.injection_seed,
+    )
+
+    return calibration_seed
+
+
+def result_row(config, target, coordinates, result, batch_index=None,
+               calibration_split_seed=None):
     position = dict(zip(target.axis_sizes, coordinates))
     valid_pairs = result["valid_pairs"]
     return {
@@ -52,7 +93,16 @@ def result_row(config, target, coordinates, result, batch_index):
         "kernel_column": position.get("kernel_column"),
         "out_feature": position.get("out_feature"),
         "in_feature": position.get("in_feature"),
-        "injected_value": config.value,
+        "value_mode": config.value_mode,
+        "injection_seed": config.injection_seed,
+        "calibration_split_seed": calibration_split_seed,
+        "activation_min": getattr(target, "min_value", None),
+        "activation_max": getattr(target, "max_value", None),
+        "injected_value": (
+            target.value
+            if config.method == "activation_overwrite"
+            else None
+        ),
         "bit_index": config.bit_index,
         "weight_bits_before": result.get("weight_bits_before"),
         "weight_bits_after": result.get("weight_bits_after"),
@@ -63,7 +113,8 @@ def result_row(config, target, coordinates, result, batch_index):
         "changed_predictions": result["changed_predictions"],
         "valid_pairs": valid_pairs,
         "changed_predictions_pct": (
-            round(100 * result["changed_predictions"] / valid_pairs, 8) if valid_pairs else None
+            round(100 * result["changed_predictions"] / valid_pairs, 8)
+            if valid_pairs else None
         ),
         "invalid_reference": result["invalid_reference"],
         "invalid_faulty": result["invalid_faulty"],
@@ -100,11 +151,13 @@ def prepare_method(config, device):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="Pfad zur Versuchskonfiguration (JSON)")
+    parser.add_argument("--config", type=Path, required=True, 
+                        help="Pfad zur Versuchskonfiguration (JSON)")
     parser.add_argument("--limit", type=int, help="Bildzahl für einen Probelauf")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path, help="Pfad zur neuen Ergebnis-CSV")
-    mode.add_argument("--check-config", action="store_true", help="Nur Konfiguration und Checkpoint prüfen")
+    mode.add_argument("--check-config", action="store_true", 
+                      help="Nur Konfiguration und Checkpoint prüfen")
     args = parser.parse_args(argv)
 
     if args.limit is not None:
@@ -129,9 +182,11 @@ def main(argv=None):
         # Auch den letzten Listeneintrag prüfen, bevor der erste Versuch läuft.
         positions = resolve_positions(config.positions, target.axis_sizes, config.layer)
         if args.check_config:
-            print(f"Konfiguration gültig: {config.model}/{config.layer}, {len(positions)} Einzelversuche.")
+            print(f"Konfiguration gültig: {config.model}/{config.layer}, "
+                  f"{len(positions)} Einzelversuche.")
             return 0
         dataset = load_dataset(config, args.limit)
+        calibration_split_seed = prepare_random_activation(config, target)
     except ValueError as error:
         parser.error(str(error))
 
@@ -139,7 +194,8 @@ def main(argv=None):
     rows = []
     for coordinates in positions:
         result = evaluate(target, dataset, coordinates)
-        rows.append(result_row(config, target, coordinates, result, batch_index))
+        rows.append(result_row(config, target, coordinates, result, batch_index,
+                               calibration_split_seed))
 
     # Erst nach der Auswertung schreiben. Modus "x" schützt vorhandene Dateien.
     try:

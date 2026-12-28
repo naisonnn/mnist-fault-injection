@@ -13,6 +13,12 @@ from torch.utils.data import TensorDataset
 from src.fault_injection import run_experiments
 from src.fault_injection.evaluation import MODEL_CLASSES
 
+from src.fault_injection.activation_overwrite import (
+    CALIBRATION_BATCH_SIZE,
+    measure_activation_range,
+    sample_activation_value,
+)
+
 
 class ActivationOverwriteTests(unittest.TestCase):
     def setUp(self):
@@ -116,6 +122,182 @@ class ActivationOverwriteTests(unittest.TestCase):
         self.assertEqual(row["changed_predictions"], "2")
         self.assertEqual(float(row["accuracy_without_pct"]), 100.0)
         self.assertEqual(float(row["accuracy_with_pct"]), 0.0)
+
+    def test_pool1_overwrite_changes_predictions(self):
+        self.configure(
+            "cnn",
+            "pool1",
+            0.5,
+            [
+                {"channel": 0, "row": 0, "column": 0},
+                {"channel": 7, "row": 13, "column": 13},
+            ],
+        )
+
+        # Gezielten Test-Checkpoint erzeugen, damit eine Veränderung
+        # der ersten Aktivierung die Klassifikation beeinflusst.
+        checkpoint_path = self.root / "model.pt"
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+
+        state_dict = checkpoint["model_state_dict"]
+
+        state_dict["conv2.weight"][0, 0, 1, 1] = 1.0
+        state_dict["classifier.weight"][9, 0] = 1.0
+
+        torch.save(checkpoint, checkpoint_path)
+
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            return_value=self.dataset,
+        ):
+            self.assertEqual(
+                self.run_program("--output", str(self.output)),
+                0,
+            )
+
+        rows = self.read_rows()
+
+        # Zwei Positionen entsprechen zwei unabhängigen Versuchen.
+        self.assertEqual(len(rows), 2)
+
+        for row in rows:
+            self.assertEqual(row["layer"], "pool1")
+            self.assertEqual(row["verified_injections"], "2")
+            self.assertEqual(row["unchanged_targets"], "0")
+
+        # Erste Position beeinflusst die Vorhersage.
+        self.assertEqual(rows[0]["changed_predictions"], "2")
+
+        # Zweite Position beeinflusst die Vorhersage nicht.
+        self.assertEqual(rows[1]["changed_predictions"], "0")
+
+    def test_measure_activation_range_across_batches(self):
+        model = MODEL_CLASSES["mlp"]()
+
+        # Modell mit kontrollierbaren Aktivierungswerten erzeugen.
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+
+            model.hidden.weight[0, 0] = 5.0
+            model.hidden.bias[0] = -2.0
+
+        # Mehr als einen Kalibrierungsbatch erzeugen.
+        count = CALIBRATION_BATCH_SIZE + 1
+
+        images = torch.zeros(count, 1, 28, 28)
+        labels = torch.zeros(count, dtype=torch.long)
+
+        # Erst das letzte Bild erzeugt den maximalen Aktivierungswert.
+        images[-1, 0, 0, 0] = 1.0
+
+        dataset = TensorDataset(images, labels)
+
+        min_value, max_value = measure_activation_range(
+            model,
+            "hidden",
+            dataset,
+            torch.device("cpu"),
+        )
+
+        self.assertEqual(min_value, -2.0)
+        self.assertEqual(max_value, 3.0)
+
+
+    def test_sample_activation_value_is_reproducible(self):
+        first = sample_activation_value(-2.0, 3.0, seed=42)
+        second = sample_activation_value(-2.0, 3.0, seed=42)
+
+        self.assertEqual(first, second)
+        self.assertGreaterEqual(first, -2.0)
+        self.assertLessEqual(first, 3.0)
+
+    def test_random_mode_calibrates_once_and_reuses_value(self):
+        self.configure(
+            "mlp",
+            "hidden",
+            0,
+            [
+                {"neuron": 0},
+                {"neuron": 1},
+            ],
+        )
+
+        # === Konfiguration auf zufällige Injektion umstellen ===
+        config = json.loads(self.path.read_text(encoding="utf-8"))
+
+        config["injection"].pop("value")
+        config["injection"].update(value_mode="random", seed=42)
+
+        self.path.write_text(json.dumps(config), encoding="utf-8")
+
+        # === Modell mit definiertem Aktivierungsintervall vorbereiten ===
+        checkpoint_path = self.root / "model.pt"
+        checkpoint = torch.load(checkpoint_path, weights_only=True)
+
+        state_dict = checkpoint["model_state_dict"]
+
+        state_dict["hidden.weight"][0, 0] = 5.0
+        state_dict["hidden.bias"][0] = -2.0
+
+        torch.save(checkpoint, checkpoint_path)
+
+        # === Konfigurationsprüfung ohne Datensatz ===
+        with patch.object(run_experiments, "load_dataset") as loader:
+            self.assertEqual(self.run_program("--check-config"), 0)
+            loader.assert_not_called()
+
+        # === Unterschiedliche Kalibrierungs- und Auswertungsdaten ===
+        images = torch.zeros(2, 1, 28, 28)
+        images[1, 0, 0, 0] = 1.0
+
+        labels = torch.zeros(2, dtype=torch.long)
+
+        evaluation_dataset = TensorDataset(images[:1], labels[:1])
+        calibration_dataset = TensorDataset(images, labels)
+
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            side_effect=[evaluation_dataset, calibration_dataset],
+        ) as loader:
+            self.assertEqual(
+                self.run_program(
+                    "--limit", "1",
+                    "--output", str(self.output),
+                ),
+                0,
+            )
+
+            # Limit gilt nur für die Auswertung.
+            self.assertEqual(loader.call_count, 2)
+
+        # === CSV überprüfen ===
+        rows = self.read_rows()
+
+        self.assertEqual(len(rows), 2)
+
+        for row in rows:
+            self.assertEqual(row["value_mode"], "random")
+            self.assertEqual(row["injection_seed"], "42")
+
+            self.assertEqual(float(row["activation_min"]), -2.0)
+            self.assertEqual(float(row["activation_max"]), 3.0)
+
+            self.assertAlmostEqual(
+                float(row["injected_value"]),
+                1.197134,
+                places=6,
+            )
+
+            self.assertEqual(row["injections_attempted"], "1")
+
+        # Beide Versuche verwenden denselben Injektionswert.
+        self.assertEqual(
+            rows[0]["injected_value"],
+            rows[1]["injected_value"],
+        )
 
 
 if __name__ == "__main__":
