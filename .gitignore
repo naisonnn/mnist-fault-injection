@@ -4,9 +4,13 @@
 /data/
 /media/
 /checkpoints/
+/results/
 __pycache__/
 *.egg-info/
 /src/presentation/manim/media/
+
+# Automatisch generierte Experimentkonfigurationen
+/experiments/final/
 
 # Dateien
 *.pyc

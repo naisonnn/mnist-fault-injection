@@ -2,12 +2,17 @@
 
 import argparse
 import csv
+import json
+import math
+from time import perf_counter
 from pathlib import Path
+from dataclasses import replace
 
-from src.fault_injection.experiment_config import read_config, resolve_positions
+from src.fault_injection.experiment_config import read_config, resolve_trials
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+DEFAULT_CALIBRATION_SPLIT_SEED = 42
 
 def load_dataset(config, limit):
     import torch
@@ -31,9 +36,58 @@ def load_dataset(config, limit):
     return dataset
 
 
-def result_row(config, target, coordinates, result, batch_index):
-    position = dict(zip(target.axis_sizes, coordinates))
+def prepare_random_activation(config, target):
+    """Kalibriert bei Bedarf den zufälligen Aktivierungswert."""
+
+    if config.value_mode != "random":
+        return None
+
+    from src.fault_injection.activation_overwrite import (
+        calibrate_activation_target,
+    )
+
+    # Für die Kalibrierung werden Validierungsdaten verwendet.
+    calibration_seed = (
+        config.split_seed
+        if config.split_seed is not None
+        else DEFAULT_CALIBRATION_SPLIT_SEED
+    )
+
+    calibration_config = replace(
+        config,
+        dataset="validation",
+        split_seed=calibration_seed,
+    )
+
+    # Die Kalibrierung verwendet immer sämtliche Validierungsbilder.
+    calibration_dataset = load_dataset(
+        calibration_config,
+        limit=None,
+    )
+
+    calibrate_activation_target(
+        target,
+        calibration_dataset,
+        config.injection_seed,
+    )
+
+    return calibration_seed
+
+
+def result_row(config, target, coordinate_group, result, batch_index=None,
+               calibration_split_seed=None, trial_index=None):
+    positions = [
+        dict(zip(target.axis_sizes, coordinates))
+        for coordinates in coordinate_group
+    ]
+
+    # Separate Koordinatenspalten nur bei einer Einzelposition befüllen.
+    position = positions[0] if len(positions) == 1 else {}
+
     valid_pairs = result["valid_pairs"]
+
+    target_capacity = math.prod(target.axis_sizes.values())
+
     return {
         "model": config.model,
         "checkpoint": config.checkpoint.as_posix(),
@@ -41,12 +95,72 @@ def result_row(config, target, coordinates, result, batch_index):
         "split_seed": config.split_seed,
         "method": config.method,
         "layer": config.layer,
+        "trial_index": trial_index,
+        "injection_count": len(positions),
+        "target_capacity": target_capacity,
+        "injection_fraction_pct": round(
+            100 * len(positions) / target_capacity,
+            8,
+        ),
+        "positions": json.dumps(positions),
+        "position_mode": (
+            "random_positions"
+            if config.random_positions is not None
+            else "position_groups"
+            if config.position_groups is not None
+            else "positions"
+        ),
+        "position_seed": (
+            config.random_positions.seed
+            if config.random_positions is not None
+            else None
+        ),
         "batch": batch_index,
         "channel": position.get("channel"),
         "row": position.get("row"),
         "column": position.get("column"),
         "neuron": position.get("neuron"),
-        "injected_value": config.value,
+        "out_channel": position.get("out_channel"),
+        "in_channel": position.get("in_channel"),
+        "kernel_row": position.get("kernel_row"),
+        "kernel_column": position.get("kernel_column"),
+        "out_feature": position.get("out_feature"),
+        "in_feature": position.get("in_feature"),
+        "value_mode": config.value_mode,
+        "injection_seed": config.injection_seed,
+        "calibration_split_seed": calibration_split_seed,
+        "activation_min": getattr(target, "min_value", None),
+        "activation_max": getattr(target, "max_value", None),
+        "injected_value": (
+            target.value
+            if config.method == "activation_overwrite"
+            else None
+        ),
+        "bit_index": config.bit_index,
+        "bit_mode": (
+            "random"
+            if config.random_bit is not None
+            else "fixed"
+            if config.method == "weight_bitflip"
+            else None
+        ),
+        "bit_seed": (
+            config.random_bit.seed
+            if config.random_bit is not None
+            else None
+        ),
+        "bit_min": (
+            config.random_bit.min_bit
+            if config.random_bit is not None
+            else None
+        ),
+        "bit_max": (
+            config.random_bit.max_bit
+            if config.random_bit is not None
+            else None
+        ),
+        "weight_bits_before": result.get("weight_bits_before"),
+        "weight_bits_after": result.get("weight_bits_after"),
         "samples": result["total"],
         "accuracy_without_pct": round(100 * result["accuracy"], 8),
         "accuracy_with_pct": round(100 * result["faulty_accuracy"], 8),
@@ -54,23 +168,62 @@ def result_row(config, target, coordinates, result, batch_index):
         "changed_predictions": result["changed_predictions"],
         "valid_pairs": valid_pairs,
         "changed_predictions_pct": (
-            round(100 * result["changed_predictions"] / valid_pairs, 8) if valid_pairs else None
+            round(100 * result["changed_predictions"] / valid_pairs, 8)
+            if valid_pairs else None
         ),
         "invalid_reference": result["invalid_reference"],
         "invalid_faulty": result["invalid_faulty"],
+        "injections_attempted": result["injections_attempted"],
         "verified_injections": result["verified_injections"],
         "unchanged_targets": result["unchanged_targets"],
         "passed": result["passed"],
+        "new_errors": result["new_errors"],
+        "duration_seconds": round(
+            result["duration_seconds"],
+            3,
+        ),
     }
+
+
+def prepare_method(config, device):
+    """Liefert vorbereitetes Injektionsziel, die passende Auswertungsfunktion und den
+    Batch-Index für die Ausgabedatei (.csv)."""
+    common = (config.model, config.checkpoint, device, config.layer)
+
+    # Aktivierungsinjektion
+    if config.method == "activation_overwrite":
+        from src.fault_injection.activation_overwrite import (
+            BATCH_INDEX,
+            evaluate_activation_group,
+            prepare_activation_target,
+        )
+
+        return (
+            prepare_activation_target(*common, config.value),
+            evaluate_activation_group,
+            BATCH_INDEX,
+        )
+
+    # Gewicht-Bitflips
+    from src.fault_injection.weight_bitflip import (
+    evaluate_weight_bitflip_group,
+    prepare_weight_target,
+)
+
+    target = prepare_weight_target(*common, config.bit_index)
+
+    return target, evaluate_weight_bitflip_group, None
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, required=True, help="Pfad zur Versuchskonfiguration (JSON)")
+    parser.add_argument("--config", type=Path, required=True, 
+                        help="Pfad zur Versuchskonfiguration (JSON)")
     parser.add_argument("--limit", type=int, help="Bildzahl für einen Probelauf")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--output", type=Path, help="Pfad zur neuen Ergebnis-CSV")
-    mode.add_argument("--check-config", action="store_true", help="Nur Konfiguration und Checkpoint prüfen")
+    mode.add_argument("--check-config", action="store_true", 
+                      help="Nur Konfiguration und Checkpoint prüfen")
     args = parser.parse_args(argv)
 
     if args.limit is not None:
@@ -89,31 +242,76 @@ def main(argv=None):
     # Syntaxfehler und unbekannte Felder melden, bevor PyTorch geladen wird.
     import torch
 
-    from src.fault_injection.activation_overwrite import (
-        BATCH_INDEX,
-        evaluate_activation_overwrite,
-        prepare_activation_target,
-    )
-
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
-        target = prepare_activation_target(
-            config.model, config.checkpoint, device, config.layer, config.value
-        )
+        target, evaluate, batch_index = prepare_method(config, device)
+        
         # Auch den letzten Listeneintrag prüfen, bevor der erste Versuch läuft.
-        positions = resolve_positions(config.positions, target.axis_sizes, config.layer)
+        # Alle Versuche und deren Positionen vor der Ausführung überprüfen.
+        trials = resolve_trials(
+            config,
+            target.axis_sizes,
+        )
+
         if args.check_config:
-            print(f"Konfiguration gültig: {config.model}/{config.layer}, {len(positions)} Einzelversuche.")
+            print(
+                f"Konfiguration gültig: "
+                f"{config.model}/{config.layer}, "
+                f"{len(trials)} Versuche."
+            )
+
+            print(
+                "Injektionsanzahlen pro Versuch:",
+                [len(group) for group in trials],
+            )
+
+            if config.method == "weight_bitflip":
+                print(f"Ausgewählte Bitposition: {config.bit_index}")
+
+                if config.random_bit is not None:
+                    print(
+                        f"Bitbereich: "
+                        f"{config.random_bit.min_bit} bis "
+                        f"{config.random_bit.max_bit} "
+                        f"(Seed: {config.random_bit.seed})"
+                    )
+
             return 0
+        
         dataset = load_dataset(config, args.limit)
+        calibration_split_seed = prepare_random_activation(config, target)
     except ValueError as error:
         parser.error(str(error))
 
     print(f"Datensatz: {config.dataset} | Bilder: {len(dataset)} | Gerät: {device}")
     rows = []
-    for coordinates in positions:
-        result = evaluate_activation_overwrite(target, dataset, coordinates)
-        rows.append(result_row(config, target, coordinates, result, BATCH_INDEX))
+
+    for trial_index, coordinate_group in enumerate(trials, start=1):
+        print(f"\n===== Versuch {trial_index}/{len(trials)} =====")
+
+        start_time = perf_counter()
+
+        result = evaluate(
+            target,
+            dataset,
+            coordinate_group,
+        )
+
+        result["duration_seconds"] = (
+            perf_counter() - start_time
+        )
+
+        rows.append(
+            result_row(
+                config,
+                target,
+                coordinate_group,
+                result,
+                batch_index,
+                calibration_split_seed,
+                trial_index,
+            )
+        )
 
     # Erst nach der Auswertung schreiben. Modus "x" schützt vorhandene Dateien.
     try:
