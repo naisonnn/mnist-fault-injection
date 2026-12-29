@@ -11,7 +11,14 @@ from src.model.cnn import MNIST_CNN
 from src.model.mlp import MNIST_MLP
 
 MODEL_CLASSES = {"cnn": MNIST_CNN, "mlp": MNIST_MLP}
-BATCH_SIZE = 1
+
+# Jedes Bild wird unabhängig ausgewertet. Nahe am Float32-Maximum (z. B. Bitflip
+# in Bit 30) hängt es aber vom Rechenweg und damit auch von der Batchgröße ab,
+# ob NaN/Inf entsteht. Daher alle Läufe mit derselben Größe durchführen.
+BATCH_SIZE = 500
+
+# Kennzeichnet Bilder, deren Ausgabe NaN oder Inf enthält.
+INVALID_PREDICTION = -1
 
 
 def load_model(model_name, checkpoint_path, device):
@@ -52,16 +59,16 @@ def resolve_layer(model, model_name, layer_name, supported_types):
     return layers
 
 
-def predict_number(logits):
-    if not torch.isfinite(logits).all().item():
-        return None
+def predict_numbers(logits):
+    """Bestimmt je Bild die erkannte Ziffer oder INVALID_PREDICTION."""
+    valid = torch.isfinite(logits).all(dim=1)
 
-    return logits.argmax(dim=1).item()
+    return logits.argmax(dim=1).masked_fill(~valid, INVALID_PREDICTION)
 
 
 @torch.no_grad()
 def evaluate_predictions(model, faulty_forward, dataset, device):
-    """Dasselbe Bild jeweils unverändert und mit Injektion klassifizieren."""
+    """Dieselben Bilder jeweils unverändert und mit Injektion klassifizieren."""
     total = len(dataset)
     if total == 0:
         raise ValueError("Der Auswertungsdatensatz ist leer.")
@@ -69,28 +76,37 @@ def evaluate_predictions(model, faulty_forward, dataset, device):
     correct_reference = correct_faulty = 0
     invalid_reference = invalid_faulty = 0
     valid_pairs = changed_predictions = new_errors = 0
+    count = 0
     data_loader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
 
-    for count, (images, labels) in enumerate(data_loader, start=1):
+    for images, labels in data_loader:
         images = images.to(device)
-        label = labels.item()
+        labels = labels.to(device)
 
-        reference_number = predict_number(model(images))
-        faulty_number = predict_number(faulty_forward(images))
+        reference = predict_numbers(model(images))
+        faulty = predict_numbers(faulty_forward(images))
 
-        invalid_reference += int(reference_number is None)
-        invalid_faulty += int(faulty_number is None)
-        correct_reference += int(reference_number == label)
-        correct_faulty += int(faulty_number == label)
+        reference_valid = reference != INVALID_PREDICTION
+        faulty_valid = faulty != INVALID_PREDICTION
+        both_valid = reference_valid & faulty_valid
 
-        if reference_number is not None and faulty_number is not None:
-            valid_pairs += 1
-            changed_predictions += int(reference_number != faulty_number)
+        reference_correct = reference == labels
+        faulty_correct = faulty == labels
 
-        if reference_number == label:
-            new_errors += int(faulty_number != label)
+        invalid_reference += (~reference_valid).sum().item()
+        invalid_faulty += (~faulty_valid).sum().item()
+        correct_reference += reference_correct.sum().item()
+        correct_faulty += faulty_correct.sum().item()
 
-        if count % 1000 == 0:
+        valid_pairs += both_valid.sum().item()
+        changed_predictions += (both_valid & (reference != faulty)).sum().item()
+        new_errors += (reference_correct & ~faulty_correct).sum().item()
+
+        previous_count = count
+        count += len(images)
+
+        # Fortschritt bei jedem vollen Tausender ausgeben.
+        if count // 1000 > previous_count // 1000:
             print(f"Ausgewertet: {count}/{total}")
 
     # Ungültige Ausgaben bleiben im Nenner und zählen als nicht korrekt.

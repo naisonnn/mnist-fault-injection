@@ -62,7 +62,7 @@ def check_fields(obj, path, required, optional=()):
     allowed = (*required, *optional)
     for key in obj:
         if key in ("batch", "batch_index", "batch_size"):
-            raise ValueError(f"{path}.{key}: Der Batch ist fest (Index 0, Größe 1).")
+            raise ValueError(f"{path}.{key}: Der Batch ist fest (jedes Bild erhält dieselbe Injektion).")
         if key not in allowed:
             raise ValueError(
                 f"{path}.{key}: Unbekanntes Feld.{suggestion(key, allowed)} "
