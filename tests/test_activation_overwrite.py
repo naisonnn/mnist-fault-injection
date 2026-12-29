@@ -11,7 +11,7 @@ import torch
 from torch.utils.data import TensorDataset
 
 from src.fault_injection import run_experiments
-from src.fault_injection.evaluation import MODEL_CLASSES
+from src.fault_injection.evaluation import BATCH_SIZE, MODEL_CLASSES, evaluate_predictions
 
 from src.fault_injection.activation_overwrite import (
     CALIBRATION_BATCH_SIZE,
@@ -91,7 +91,7 @@ class ActivationOverwriteTests(unittest.TestCase):
             self.run_program("--check-config")
         self.assertIn("Meintest du 'conv1'?", stderr.getvalue())
 
-    def test_conv2_two_independent_positions_and_fixed_batch(self):
+    def test_conv2_two_independent_positions_in_every_image(self):
         # 0.1 deckt auch die Rundung des injizierten Werts in Float32 ab.
         self.configure("cnn", "conv2", 0.1, [
             {"channel": 1, "row": 7, "column": 8},
@@ -104,7 +104,7 @@ class ActivationOverwriteTests(unittest.TestCase):
             ("1", "7", "8"), ("2", "0", "13"),
         ])
         for row in rows:
-            self.assertEqual((row["layer"], row["batch"], row["neuron"]), ("conv2", "0", ""))
+            self.assertEqual((row["layer"], row["batch_size"], row["neuron"]), ("conv2", str(BATCH_SIZE), ""))
             self.assertEqual((row["verified_injections"], row["unchanged_targets"]), ("2", "0"))
 
     def test_linear_layer_counts_already_equal_value_separately(self):
@@ -112,7 +112,7 @@ class ActivationOverwriteTests(unittest.TestCase):
         with patch.object(run_experiments, "load_dataset", return_value=self.dataset):
             self.assertEqual(self.run_program("--output", str(self.output)), 0)
         [row] = self.read_rows()
-        self.assertEqual((row["neuron"], row["channel"], row["batch"]), ("11", "", "0"))
+        self.assertEqual((row["neuron"], row["channel"], row["batch_size"]), ("11", "", str(BATCH_SIZE)))
         self.assertEqual((row["verified_injections"], row["unchanged_targets"]), ("0", "2"))
 
     def test_linear_output_overwrite_changes_predictions(self):
@@ -524,6 +524,58 @@ class ActivationOverwriteTests(unittest.TestCase):
             [int(row["injections_attempted"]) for row in rows],
             [2, 6, 10],
         )
+
+    def test_results_do_not_depend_on_batch_size(self):
+        # Zufällige Gewichte und Bilder; 7 Bilder ergeben auch unvollständige Batches.
+        torch.manual_seed(0)
+        checkpoint = self.root / "model.pt"
+        torch.save({"model_state_dict": MODEL_CLASSES["cnn"]().state_dict()}, checkpoint)
+        dataset = TensorDataset(torch.rand(7, 1, 28, 28), torch.arange(7))
+
+        results = []
+        for batch_size in (1, 3, 7):
+            with (
+                patch("src.fault_injection.evaluation.BATCH_SIZE", batch_size),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                target = prepare_activation_target(
+                    "cnn", checkpoint, torch.device("cpu"), "conv1", 50.0,
+                )
+                results.append(evaluate_activation_group(
+                    target, dataset, [(0, 5, 5), (3, 14, 14), (7, 27, 27)],
+                ))
+
+        self.assertTrue(results[0]["passed"])
+        self.assertEqual(results[0]["verified_injections"], 21)
+        self.assertGreater(results[0]["changed_predictions"], 0)
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0], results[2])
+
+    def test_nonfinite_output_only_invalidates_its_own_image(self):
+        labels = torch.tensor([0, 1, 2, 3])
+        dataset = TensorDataset(torch.zeros(4, 1, 28, 28), labels)
+        reference = torch.eye(10)[:4]
+
+        faulty = reference.clone()
+        faulty[1, 5] = float("nan")     # ungültig
+        faulty[2, 7] = float("inf")     # ungültig
+        faulty[3, 9] = 2.0              # gültig, aber falsche Ziffer
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = evaluate_predictions(
+                lambda images: reference,
+                lambda images: faulty,
+                dataset,
+                torch.device("cpu"),
+            )
+
+        self.assertEqual(result["accuracy"], 1.0)
+        self.assertEqual(result["faulty_accuracy"], 0.25)
+        self.assertEqual(result["invalid_reference"], 0)
+        self.assertEqual(result["invalid_faulty"], 2)
+        self.assertEqual(result["valid_pairs"], 2)
+        self.assertEqual(result["changed_predictions"], 1)
+        self.assertEqual(result["new_errors"], 3)
 
 
 if __name__ == "__main__":

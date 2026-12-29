@@ -17,7 +17,6 @@ from src.fault_injection.evaluation import (
     resolve_layer,
 )
 
-BATCH_INDEX = 0
 IMAGE_SHAPE = (1, 28, 28)
 
 CALIBRATION_BATCH_SIZE = 128    # für Ermittlung des Wertebereichs
@@ -318,12 +317,6 @@ def evaluate_activation_group(target, dataset, coordinate_group):
         ):
             raise ValueError(f"Ungültige Injektionsposition: {position}")
 
-    # Batch-Index für alle Positionen ergänzen.
-    positions = [
-        (BATCH_INDEX, *position)
-        for position in coordinates
-    ]
-
     print(
         f"\n=== {layer_name} | "
         f"{injection_count} Injektionspositionen | "
@@ -331,15 +324,20 @@ def evaluate_activation_group(target, dataset, coordinate_group):
     )
 
     # === Tensorindizes für vektorisierte Injektion vorbereiten ===
-    index_tensors = tuple(
-        torch.tensor(axis, dtype=torch.long, device=device)
-        for axis in zip(*positions)
+    # Der Slice wählt alle Bilder des Batches aus, sodass jedes Bild
+    # dieselben Injektionen erhält. Auswahl: [Bilder, Positionen]
+    selection = (
+        slice(None),
+        *(
+            torch.tensor(axis, dtype=torch.long, device=device)
+            for axis in zip(*coordinates)
+        ),
     )
 
     # === Vektorisierte Injektionsfunktion ===
     def vectorized_overwrite(module, input_val, output):
         if injector.get_current_layer() == target.layer_index:
-            output[index_tensors] = value
+            output[selection] = value
 
         injector.updateLayer()
 
@@ -379,8 +377,8 @@ def evaluate_activation_group(target, dataset, coordinate_group):
         activations.clear()
 
         # Alle ausgewählten Aktivierungswerte auslesen.
-        before = reference_activation[index_tensors]
-        after = faulty_activation[index_tensors]
+        before = reference_activation[selection]
+        after = faulty_activation[selection]
 
         # Änderungen im gesamten Aktivierungstensor ermitteln.
         different = (
@@ -402,15 +400,15 @@ def evaluate_activation_group(target, dataset, coordinate_group):
         # Es dürfen keine weiteren Aktivierungen verändert werden.
         if targets_correct and changed == expected_changes:
             verified_injections += expected_changes
-            unchanged_targets += injection_count - expected_changes
+            unchanged_targets += before.numel() - expected_changes
 
         # Beispielausgabe für das erste Bild.
         if seen == 0:
-            print(f"Erstes Bild, Beispielwerte vorher: {before[:3].tolist()}")
-            print(f"Erstes Bild, Beispielwerte nachher: {after[:3].tolist()}")
-            print(f"Geänderte Aktivierungswerte: {changed}")
+            print(f"Erstes Bild, Beispielwerte vorher: {before[0, :3].tolist()}")
+            print(f"Erstes Bild, Beispielwerte nachher: {after[0, :3].tolist()}")
+            print(f"Geänderte Aktivierungswerte: {different[0].sum().item()}")
 
-        seen += 1
+        seen += len(images)
 
         return logits
 

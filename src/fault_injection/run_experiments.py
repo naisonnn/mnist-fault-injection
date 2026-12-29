@@ -74,7 +74,7 @@ def prepare_random_activation(config, target):
     return calibration_seed
 
 
-def result_row(config, target, coordinate_group, result, batch_index=None,
+def result_row(config, target, coordinate_group, result, batch_size=None,
                calibration_split_seed=None, trial_index=None):
     positions = [
         dict(zip(target.axis_sizes, coordinates))
@@ -115,7 +115,7 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
             if config.random_positions is not None
             else None
         ),
-        "batch": batch_index,
+        "batch_size": batch_size,
         "channel": position.get("channel"),
         "row": position.get("row"),
         "column": position.get("column"),
@@ -186,14 +186,15 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
 
 
 def prepare_method(config, device):
-    """Liefert vorbereitetes Injektionsziel, die passende Auswertungsfunktion und den
-    Batch-Index für die Ausgabedatei (.csv)."""
+    """Liefert vorbereitetes Injektionsziel, die passende Auswertungsfunktion und die
+    Batchgröße für die Ausgabedatei (.csv)."""
+    from src.fault_injection.evaluation import BATCH_SIZE
+
     common = (config.model, config.checkpoint, device, config.layer)
 
     # Aktivierungsinjektion
     if config.method == "activation_overwrite":
         from src.fault_injection.activation_overwrite import (
-            BATCH_INDEX,
             evaluate_activation_group,
             prepare_activation_target,
         )
@@ -201,7 +202,7 @@ def prepare_method(config, device):
         return (
             prepare_activation_target(*common, config.value),
             evaluate_activation_group,
-            BATCH_INDEX,
+            BATCH_SIZE,
         )
 
     # Gewicht-Bitflips
@@ -212,7 +213,7 @@ def prepare_method(config, device):
 
     target = prepare_weight_target(*common, config.bit_index)
 
-    return target, evaluate_weight_bitflip_group, None
+    return target, evaluate_weight_bitflip_group, BATCH_SIZE
 
 
 def main(argv=None):
@@ -244,7 +245,7 @@ def main(argv=None):
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
-        target, evaluate, batch_index = prepare_method(config, device)
+        target, evaluate, batch_size = prepare_method(config, device)
         
         # Auch den letzten Listeneintrag prüfen, bevor der erste Versuch läuft.
         # Alle Versuche und deren Positionen vor der Ausführung überprüfen.
@@ -307,7 +308,7 @@ def main(argv=None):
                 target,
                 coordinate_group,
                 result,
-                batch_index,
+                batch_size,
                 calibration_split_seed,
                 trial_index,
             )
