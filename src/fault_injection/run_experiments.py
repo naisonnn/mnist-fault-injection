@@ -3,6 +3,8 @@
 import argparse
 import csv
 import json
+import math
+from time import perf_counter
 from pathlib import Path
 from dataclasses import replace
 
@@ -83,6 +85,9 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
     position = positions[0] if len(positions) == 1 else {}
 
     valid_pairs = result["valid_pairs"]
+
+    target_capacity = math.prod(target.axis_sizes.values())
+
     return {
         "model": config.model,
         "checkpoint": config.checkpoint.as_posix(),
@@ -92,6 +97,11 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
         "layer": config.layer,
         "trial_index": trial_index,
         "injection_count": len(positions),
+        "target_capacity": target_capacity,
+        "injection_fraction_pct": round(
+            100 * len(positions) / target_capacity,
+            8,
+        ),
         "positions": json.dumps(positions),
         "position_mode": (
             "random_positions"
@@ -167,6 +177,11 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
         "verified_injections": result["verified_injections"],
         "unchanged_targets": result["unchanged_targets"],
         "passed": result["passed"],
+        "new_errors": result["new_errors"],
+        "duration_seconds": round(
+            result["duration_seconds"],
+            3,
+        ),
     }
 
 
@@ -274,10 +289,16 @@ def main(argv=None):
     for trial_index, coordinate_group in enumerate(trials, start=1):
         print(f"\n===== Versuch {trial_index}/{len(trials)} =====")
 
+        start_time = perf_counter()
+
         result = evaluate(
             target,
             dataset,
             coordinate_group,
+        )
+
+        result["duration_seconds"] = (
+            perf_counter() - start_time
         )
 
         rows.append(
