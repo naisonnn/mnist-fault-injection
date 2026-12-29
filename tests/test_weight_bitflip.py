@@ -14,6 +14,7 @@ from src.fault_injection import run_experiments
 from src.fault_injection.evaluation import MODEL_CLASSES
 from src.fault_injection.weight_bitflip import (
     apply_weight_bitflip,
+    apply_weight_bitflip_group,
     prepare_weight_target,
 )
 
@@ -138,6 +139,175 @@ class WeightBitflipTests(unittest.TestCase):
         self.assertEqual(float(row["accuracy_with_pct"]), 0.0)
         self.assertEqual(row["invalid_faulty"], "2")
         self.assertEqual(row["valid_pairs"], "0")
+
+    def test_weight_group_flips_exact_bits_and_keeps_reference(self):
+        model = MODEL_CLASSES["cnn"]()
+
+        with torch.no_grad():
+            model.conv1.weight.fill_(1.0)
+
+        torch.save(
+            {"model_state_dict": model.state_dict()},
+            self.checkpoint,
+        )
+
+        # Das höchste Bit testen, um auch den Int32-Sonderfall abzudecken.
+        target = prepare_weight_target(
+            "cnn",
+            self.checkpoint,
+            torch.device("cpu"),
+            "conv1",
+            31,
+        )
+
+        groups = [
+            ((0, 0, 1, 1), (1, 0, 1, 1)),
+            ((2, 0, 1, 1),),
+        ]
+
+        for group in groups:
+            with self.subTest(group=group):
+                faulty, before, after, passed = (
+                    apply_weight_bitflip_group(target, group)
+                )
+
+                self.assertTrue(passed)
+
+                self.assertEqual(
+                    before,
+                    [0x3F800000] * len(group),
+                )
+
+                self.assertEqual(
+                    after,
+                    [0xBF800000] * len(group),
+                )
+
+                # Sämtliche Parameter des Modells überprüfen.
+                for name, reference in model.state_dict().items():
+                    expected = reference.view(torch.int32).clone()
+
+                    if name == "conv1.weight":
+                        for position in group:
+                            expected[position] = (
+                                0xBF800000 - (1 << 32)
+                            )
+
+                    torch.testing.assert_close(
+                        faulty.state_dict()[name].view(torch.int32),
+                        expected,
+                        atol=0,
+                        rtol=0,
+                    )
+
+                    # Das Referenzmodell darf sich nicht verändern.
+                    torch.testing.assert_close(
+                        target.model.state_dict()[name],
+                        reference,
+                        atol=0,
+                        rtol=0,
+                    )
+
+    def test_weight_groups_produce_one_csv_row_per_trial(self):
+        model = MODEL_CLASSES["mlp"]()
+
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+
+            model.hidden.weight.fill_(1.0)
+
+        torch.save(
+            {"model_state_dict": model.state_dict()},
+            self.checkpoint,
+        )
+
+        self.configure(
+            "mlp",
+            "hidden",
+            29,
+            [{"out_feature": 0, "in_feature": 0}],
+        )
+
+        # === Konfiguration auf Positionsgruppen umstellen ===
+        config = json.loads(
+            self.config.read_text(encoding="utf-8")
+        )
+
+        injection = config["injection"]
+        injection.pop("positions")
+
+        injection["position_groups"] = [
+            [
+                {"out_feature": 0, "in_feature": 0},
+            ],
+            [
+                {"out_feature": 0, "in_feature": 0},
+                {"out_feature": 1, "in_feature": 0},
+            ],
+        ]
+
+        self.config.write_text(
+            json.dumps(config),
+            encoding="utf-8",
+        )
+
+        # === Konfiguration ohne MNIST prüfen ===
+        with patch.object(run_experiments, "load_dataset") as loader:
+            self.assertEqual(
+                self.run_program("--check-config"),
+                0,
+            )
+
+            loader.assert_not_called()
+
+        # === Auswertungsdatensatz erstellen ===
+        dataset = TensorDataset(
+            torch.zeros(2, 1, 28, 28),
+            torch.zeros(2, dtype=torch.long),
+        )
+
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            return_value=dataset,
+        ):
+            self.assertEqual(
+                self.run_program("--output", str(self.output)),
+                0,
+            )
+
+        # === CSV überprüfen ===
+        with self.output.open(encoding="utf-8", newline="") as file:
+            rows = list(csv.DictReader(file))
+
+        self.assertEqual(len(rows), 2)
+
+        self.assertEqual(
+            [int(row["injection_count"]) for row in rows],
+            [1, 2],
+        )
+
+        # Gewichts-Bitflips finden einmal pro Modell statt.
+        self.assertEqual(
+            [int(row["injections_attempted"]) for row in rows],
+            [1, 2],
+        )
+
+        self.assertEqual(
+            [int(row["verified_injections"]) for row in rows],
+            [1, 2],
+        )
+
+        self.assertEqual(
+            json.loads(rows[1]["weight_bits_before"]),
+            ["0x3f800000", "0x3f800000"],
+        )
+
+        self.assertEqual(
+            json.loads(rows[1]["weight_bits_after"]),
+            ["0x1f800000", "0x1f800000"],
+        )
 
 
 if __name__ == "__main__":

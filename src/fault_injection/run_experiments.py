@@ -141,6 +141,7 @@ def prepare_method(config, device):
     Batch-Index für die Ausgabedatei (.csv)."""
     common = (config.model, config.checkpoint, device, config.layer)
 
+    # Aktivierungsinjektion
     if config.method == "activation_overwrite":
         from src.fault_injection.activation_overwrite import (
             BATCH_INDEX,
@@ -154,13 +155,15 @@ def prepare_method(config, device):
             BATCH_INDEX,
         )
 
+    # Gewicht-Bitflips
     from src.fault_injection.weight_bitflip import (
-        evaluate_weight_bitflip,
-        prepare_weight_target,
-    )
+    evaluate_weight_bitflip_group,
+    prepare_weight_target,
+)
 
     target = prepare_weight_target(*common, config.bit_index)
-    return target, evaluate_weight_bitflip, None
+
+    return target, evaluate_weight_bitflip_group, None
 
 
 def main(argv=None):
@@ -226,21 +229,11 @@ def main(argv=None):
     for trial_index, coordinate_group in enumerate(trials, start=1):
         print(f"\n===== Versuch {trial_index}/{len(trials)} =====")
 
-        # Aktivierungsinjektionen unterstützen bereits ganze Gruppen.
-        if config.method == "activation_overwrite":
-            result = evaluate(
-                target,
-                dataset,
-                coordinate_group,
-            )
-
-        # Gewichts-Bitflips unterstützen bislang eine Einzelposition.
-        else:
-            result = evaluate(
-                target,
-                dataset,
-                coordinate_group[0],
-            )
+        result = evaluate(
+            target,
+            dataset,
+            coordinate_group,
+        )
 
         rows.append(
             result_row(

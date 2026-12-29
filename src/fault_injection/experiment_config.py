@@ -126,13 +126,6 @@ def read_config(path, project_root):
         else "positions"
     )
 
-    # Mehrfachinjektionen werden zunächst nur für Aktivierungsinjektionen unterstützt.
-    if position_key == "position_groups" and method != "activation_overwrite":
-        raise ValueError(
-            "injection.position_groups: Derzeit nur für "
-            "activation_overwrite unterstützt."
-        )
-
     # Das ausgewählte Positionsfeld wird zum Pflichtfeld.
     common_fields = (*common_fields, position_key)
 
