@@ -2,10 +2,11 @@
 
 import argparse
 import csv
+import json
 from pathlib import Path
 from dataclasses import replace
 
-from src.fault_injection.experiment_config import read_config, resolve_positions
+from src.fault_injection.experiment_config import read_config, resolve_trials
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -71,9 +72,16 @@ def prepare_random_activation(config, target):
     return calibration_seed
 
 
-def result_row(config, target, coordinates, result, batch_index=None,
-               calibration_split_seed=None):
-    position = dict(zip(target.axis_sizes, coordinates))
+def result_row(config, target, coordinate_group, result, batch_index=None,
+               calibration_split_seed=None, trial_index=None):
+    positions = [
+        dict(zip(target.axis_sizes, coordinates))
+        for coordinates in coordinate_group
+    ]
+
+    # Separate Koordinatenspalten nur bei einer Einzelposition befüllen.
+    position = positions[0] if len(positions) == 1 else {}
+
     valid_pairs = result["valid_pairs"]
     return {
         "model": config.model,
@@ -82,6 +90,9 @@ def result_row(config, target, coordinates, result, batch_index=None,
         "split_seed": config.split_seed,
         "method": config.method,
         "layer": config.layer,
+        "trial_index": trial_index,
+        "injection_count": len(positions),
+        "positions": json.dumps(positions),
         "batch": batch_index,
         "channel": position.get("channel"),
         "row": position.get("row"),
@@ -133,12 +144,15 @@ def prepare_method(config, device):
     if config.method == "activation_overwrite":
         from src.fault_injection.activation_overwrite import (
             BATCH_INDEX,
-            evaluate_activation_overwrite,
+            evaluate_activation_group,
             prepare_activation_target,
         )
 
-        target = prepare_activation_target(*common, config.value)
-        return target, evaluate_activation_overwrite, BATCH_INDEX
+        return (
+            prepare_activation_target(*common, config.value),
+            evaluate_activation_group,
+            BATCH_INDEX,
+        )
 
     from src.fault_injection.weight_bitflip import (
         evaluate_weight_bitflip,
@@ -179,12 +193,28 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     try:
         target, evaluate, batch_index = prepare_method(config, device)
+        
         # Auch den letzten Listeneintrag prüfen, bevor der erste Versuch läuft.
-        positions = resolve_positions(config.positions, target.axis_sizes, config.layer)
+        # Alle Versuche und deren Positionen vor der Ausführung überprüfen.
+        trials = resolve_trials(
+            config,
+            target.axis_sizes,
+        )
+
         if args.check_config:
-            print(f"Konfiguration gültig: {config.model}/{config.layer}, "
-                  f"{len(positions)} Einzelversuche.")
+            print(
+                f"Konfiguration gültig: "
+                f"{config.model}/{config.layer}, "
+                f"{len(trials)} Versuche."
+            )
+
+            print(
+                "Injektionsanzahlen pro Versuch:",
+                [len(group) for group in trials],
+            )
+
             return 0
+        
         dataset = load_dataset(config, args.limit)
         calibration_split_seed = prepare_random_activation(config, target)
     except ValueError as error:
@@ -192,10 +222,37 @@ def main(argv=None):
 
     print(f"Datensatz: {config.dataset} | Bilder: {len(dataset)} | Gerät: {device}")
     rows = []
-    for coordinates in positions:
-        result = evaluate(target, dataset, coordinates)
-        rows.append(result_row(config, target, coordinates, result, batch_index,
-                               calibration_split_seed))
+
+    for trial_index, coordinate_group in enumerate(trials, start=1):
+        print(f"\n===== Versuch {trial_index}/{len(trials)} =====")
+
+        # Aktivierungsinjektionen unterstützen bereits ganze Gruppen.
+        if config.method == "activation_overwrite":
+            result = evaluate(
+                target,
+                dataset,
+                coordinate_group,
+            )
+
+        # Gewichts-Bitflips unterstützen bislang eine Einzelposition.
+        else:
+            result = evaluate(
+                target,
+                dataset,
+                coordinate_group[0],
+            )
+
+        rows.append(
+            result_row(
+                config,
+                target,
+                coordinate_group,
+                result,
+                batch_index,
+                calibration_split_seed,
+                trial_index,
+            )
+        )
 
     # Erst nach der Auswertung schreiben. Modus "x" schützt vorhandene Dateien.
     try:

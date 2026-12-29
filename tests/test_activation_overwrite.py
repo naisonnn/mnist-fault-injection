@@ -383,6 +383,77 @@ class ActivationOverwriteTests(unittest.TestCase):
         self.assertEqual(result["verified_injections"], 4)
         self.assertEqual(result["unchanged_targets"], 0)
 
+    def test_position_groups_produce_one_csv_row_per_trial(self):
+        self.configure(
+            "mlp",
+            "hidden",
+            0.5,
+            [{"neuron": 0}],
+        )
+
+        # === Konfiguration auf Positionsgruppen umstellen ===
+        config = json.loads(
+            self.path.read_text(encoding="utf-8")
+        )
+
+        injection = config["injection"]
+        injection.pop("positions")
+
+        injection["position_groups"] = [
+            [{"neuron": 0}],
+            [{"neuron": 0}, {"neuron": 1}],
+            [{"neuron": 0}, {"neuron": 1}, {"neuron": 2}],
+        ]
+
+        self.path.write_text(
+            json.dumps(config),
+            encoding="utf-8",
+        )
+
+        # Konfigurationsprüfung darf keine MNIST-Daten laden.
+        with patch.object(run_experiments, "load_dataset") as loader:
+            self.assertEqual(
+                self.run_program("--check-config"),
+                0,
+            )
+            loader.assert_not_called()
+
+        # === Experiment ausführen ===
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            return_value=self.dataset,
+        ):
+            self.assertEqual(
+                self.run_program("--output", str(self.output)),
+                0,
+            )
+
+        rows = self.read_rows()
+
+        # Drei Gruppen ergeben genau drei CSV-Zeilen.
+        self.assertEqual(len(rows), 3)
+
+        self.assertEqual(
+            [int(row["injection_count"]) for row in rows],
+            [1, 2, 3],
+        )
+
+        # Der Testdatensatz enthält zwei Bilder.
+        self.assertEqual(
+            [int(row["injections_attempted"]) for row in rows],
+            [2, 4, 6],
+        )
+
+        self.assertEqual(
+            json.loads(rows[2]["positions"]),
+            [
+                {"neuron": 0},
+                {"neuron": 1},
+                {"neuron": 2},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

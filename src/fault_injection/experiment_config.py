@@ -24,6 +24,7 @@ class ExperimentConfig:
     value: float | None     # für Aktivierungsinjektionen
     bit_index: int | None   # für Gewichts-Bitflip-Injektionen
     positions: tuple[dict[str, int], ...]
+    position_groups: tuple[tuple[dict[str, int], ...], ...] | None = None
     value_mode: str | None = None
     injection_seed: int | None = None
 
@@ -80,29 +81,60 @@ def read_config(path, project_root):
     seed = raw.get("split_seed")
     if dataset == "validation":
         if type(seed) is not int or not 0 <= seed < 2**64:
-            raise ValueError("split_seed: Für 'validation' ist eine Ganzzahl von 0 bis 2**64 - 1 erforderlich.")
+            raise ValueError(
+                "split_seed: Für 'validation' ist eine Ganzzahl "
+                "von 0 bis 2**64 - 1 erforderlich."
+            )
     elif "split_seed" in raw:
-        raise ValueError("split_seed: Für 'test' gibt es keine zufällige Aufteilung.")
+        raise ValueError(
+            "split_seed: Für 'test' gibt es keine zufällige Aufteilung."
+        )
 
     checkpoint = raw["checkpoint"]
     if not isinstance(checkpoint, str) or not checkpoint.strip() or "\0" in checkpoint:
-        raise ValueError("checkpoint: Erwartet wird ein nicht leerer Dateipfad.")
+        raise ValueError(
+            "checkpoint: Erwartet wird ein nicht leerer Dateipfad."
+        )
 
     injection = raw["injection"]
-    common_fields = ("method", "layer", "positions")
+    common_fields = ("method", "layer")
 
     check_fields(
         injection,
         "injection",
         common_fields,
-        ("value", "bit_index", "value_mode", "seed"),
+        ("positions", "position_groups", "value", "bit_index", "value_mode", "seed"),
     )
 
     method = choice(injection["method"], "injection.method", METHOD_NAMES)
     layer = injection["layer"]
 
     if not isinstance(layer, str) or not layer.strip():
-        raise ValueError("injection.layer: Erwartet wird ein Schichtname, z. B. 'conv1'.")
+        raise ValueError("injection.layer: Erwartet wird ein Schichtname, "
+                         "z. B. 'conv1'.")
+
+    # === Positionsmodus bestimmen ===
+    if ("positions" in injection) == ("position_groups" in injection):
+        raise ValueError(
+            "injection: Genau eines der Felder 'positions' "
+            "oder 'position_groups' ist erforderlich."
+        )
+
+    position_key = (
+        "position_groups"
+        if "position_groups" in injection
+        else "positions"
+    )
+
+    # Mehrfachinjektionen werden zunächst nur für Aktivierungsinjektionen unterstützt.
+    if position_key == "position_groups" and method != "activation_overwrite":
+        raise ValueError(
+            "injection.position_groups: Derzeit nur für "
+            "activation_overwrite unterstützt."
+        )
+
+    # Das ausgewählte Positionsfeld wird zum Pflichtfeld.
+    common_fields = (*common_fields, position_key)
 
     value = bit_index = value_mode = injection_seed = None
 
@@ -181,43 +213,85 @@ def read_config(path, project_root):
             *LINEAR_WEIGHT_FIELDS,
         )
 
-    # === Positionsprüfung ===
-    positions = injection["positions"]
+    # === Einzelpositionen oder Positionsgruppen einlesen ===
+    positions = ()
+    position_groups = None
+
+    if position_key == "positions":
+        positions = validate_position_list(
+            injection["positions"],
+            position_fields,
+            "injection.positions",
+        )
+
+    else:
+        groups = injection["position_groups"]
+
+        if not isinstance(groups, list) or not groups:
+            raise ValueError(
+                "injection.position_groups: Erwartet wird "
+                "eine nicht leere Liste."
+            )
+
+        position_groups = tuple(
+            validate_position_list(
+                group,
+                position_fields,
+                f"injection.position_groups (Gruppe {index})",
+            )
+            for index, group in enumerate(groups, start=1)
+        )
+
+    return ExperimentConfig(
+        model=model,
+        checkpoint=project_root / checkpoint,
+        dataset=dataset,
+        split_seed=seed,
+        method=method,
+        layer=layer,
+        value=value,
+        bit_index=bit_index,
+        positions=positions,
+        position_groups=position_groups,
+        value_mode=value_mode,
+        injection_seed=injection_seed,
+    )
+
+
+def validate_position_list(positions, position_fields, path):
+    """Überprüft den Aufbau einer Liste von Injektionspositionen."""
 
     if not isinstance(positions, list) or not positions:
-        raise ValueError("injection.positions: Erwartet wird eine nicht leere Liste.")
+        raise ValueError(
+            f"{path}: Erwartet wird eine nicht leere Liste."
+        )
 
     for index, position in enumerate(positions, start=1):
-        position_path = f"injection.positions (Eintrag {index})"
-        check_fields(position, position_path, (), position_fields)
+        position_path = f"{path} (Eintrag {index})"
+
+        check_fields(
+            position,
+            position_path,
+            (),
+            position_fields,
+        )
 
         for field, coordinate in position.items():
             if type(coordinate) is not int or coordinate < 0:
                 raise ValueError(
-                    f"{position_path}.{field}: Erwartet wird eine nicht negative Ganzzahl."
+                    f"{position_path}.{field}: Erwartet wird "
+                    "eine nicht negative Ganzzahl."
                 )
 
-    return ExperimentConfig(
-        model,
-        project_root / checkpoint,
-        dataset,
-        seed,
-        method,
-        layer,
-        value,
-        bit_index,
-        tuple(positions),
-        value_mode,
-        injection_seed,
-    )
+    return tuple(positions)
 
 
-def resolve_positions(positions, axis_sizes, layer):
+def resolve_positions(positions, axis_sizes, layer, position_path="injection.positions"):
     """Alle Positionen gegen die tatsächliche Ausgabeform der Schicht prüfen."""
     axes = tuple(axis_sizes)
     resolved = []
     for index, position in enumerate(positions, start=1):
-        path = f"injection.positions (Eintrag {index})"
+        path = f"{position_path} (Eintrag {index})"
         check_fields(position, path, axes)
         for axis, size in axis_sizes.items():
             if not 0 <= position[axis] < size:
@@ -227,3 +301,44 @@ def resolve_positions(positions, axis_sizes, layer):
                 )
         resolved.append(tuple(position[axis] for axis in axes))
     return resolved
+
+
+def resolve_trials(config, axis_sizes):
+    """Erstellt unabhängige Versuche aus den konfigurierten Positionen."""
+
+    # === Bisherige Einzelpositionen ===
+    if config.position_groups is None:
+        resolved = resolve_positions(
+            config.positions,
+            axis_sizes,
+            config.layer,
+        )
+
+        # Jede Einzelposition wird zu einer Gruppe der Größe 1.
+        return [
+            (position,)
+            for position in resolved
+        ]
+
+    # === Mehrere gleichzeitige Injektionspositionen ===
+    trials = []
+
+    for index, group in enumerate(config.position_groups, start=1):
+        path = f"injection.position_groups (Gruppe {index})"
+
+        resolved = resolve_positions(
+            group,
+            axis_sizes,
+            config.layer,
+            path,
+        )
+
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(
+                f"{path}: Doppelte Position innerhalb "
+                "einer Injektionsgruppe."
+            )
+
+        trials.append(tuple(resolved))
+
+    return trials

@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from src.fault_injection.experiment_config import read_config, resolve_positions
+from src.fault_injection.experiment_config import read_config, resolve_positions, resolve_trials
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = PROJECT_ROOT / "experiments" / "conv1_positions.json"
@@ -105,6 +105,70 @@ class ExperimentConfigTests(unittest.TestCase):
             ValueError,
             "injection.value: Unbekanntes Feld",
         ):
+            self.parse()
+
+    def test_position_groups_resolve_to_independent_trials(self):
+        injection = self.config["injection"]
+
+        injection.pop("positions")
+        injection["layer"] = "pool1"
+
+        injection["position_groups"] = [
+            [
+                {"channel": 0, "row": 0, "column": 0},
+            ],
+            [
+                {"channel": 0, "row": 0, "column": 0},
+                {"channel": 1, "row": 7, "column": 7},
+            ],
+        ]
+
+        config = self.parse()
+
+        trials = resolve_trials(
+            config,
+            {"channel": 8, "row": 14, "column": 14},
+        )
+
+        self.assertEqual(
+            trials,
+            [
+                ((0, 0, 0),),
+                ((0, 0, 0), (1, 7, 7)),
+            ],
+        )
+
+
+    def test_position_groups_reject_duplicate_and_invalid_positions(self):
+        injection = self.config["injection"]
+        injection.pop("positions")
+
+        position = {"channel": 0, "row": 0, "column": 0}
+
+        injection["position_groups"] = [
+            [position, position.copy()],
+        ]
+
+        axis_sizes = {
+            "channel": 8,
+            "row": 14,
+            "column": 14,
+        }
+
+        # Doppelte Position innerhalb desselben Versuchs.
+        with self.assertRaisesRegex(ValueError, "Gruppe 1.*Doppelte Position"):
+            resolve_trials(self.parse(), axis_sizes)
+
+        # Ungültige Koordinate.
+        injection["position_groups"][0][1]["row"] = 14
+
+        with self.assertRaisesRegex(ValueError, "Gruppe 1.*Eintrag 2.*0 bis 13"):
+            resolve_trials(self.parse(), axis_sizes)
+
+        # Beide Positionsmodi gleichzeitig sind nicht erlaubt.
+        injection["positions"] = [position]
+
+        with self.assertRaisesRegex(ValueError, "Genau eines"):
             self.parse()
 
 
