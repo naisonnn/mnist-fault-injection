@@ -1,0 +1,19 @@
+{
+    "model": "cnn",
+    "checkpoint": "checkpoints/mnist_baseline.pt",
+    "dataset": "validation",
+    "split_seed": 42,
+    "injection": {
+        "method": "weight_bitflip",
+        "layer": "conv1",
+        "random_bit": {
+            "seed": 42,
+            "min_bit": 27,
+            "max_bit": 30
+        },
+        "random_positions": {
+            "seed": 123,
+            "group_sizes": [1, 5, 10, 20, 50]
+        }
+    }
+}

@@ -27,6 +27,13 @@ class RandomPositionConfig:
 
 
 @dataclass(frozen=True)
+class RandomBitConfig:
+    seed: int
+    min_bit: int
+    max_bit: int
+
+
+@dataclass(frozen=True)
 class ExperimentConfig:
     model: str
     checkpoint: Path
@@ -41,6 +48,7 @@ class ExperimentConfig:
     value_mode: str | None = None
     injection_seed: int | None = None
     random_positions: RandomPositionConfig | None = None
+    random_bit: RandomBitConfig | None = None
 
 
 def suggestion(value, allowed):
@@ -147,6 +155,52 @@ def read_random_position_config(raw):
     )
 
 
+def read_random_bit_config(raw):
+    """Liest und überprüft die zufällige Bitposition."""
+
+    path = "injection.random_bit"
+
+    check_fields(
+        raw,
+        path,
+        ("seed", "min_bit", "max_bit"),
+    )
+
+    # === Seed überprüfen ===
+    seed = raw["seed"]
+
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError(
+            f"{path}.seed: Erwartet wird eine Ganzzahl "
+            "von 0 bis 2**64 - 1."
+        )
+
+    # === Bitbereich überprüfen ===
+    for field in ("min_bit", "max_bit"):
+        bit = raw[field]
+
+        if type(bit) is not int or not 0 <= bit <= 31:
+            raise ValueError(
+                f"{path}.{field}: Erwartet wird eine "
+                "Ganzzahl von 0 bis 31 (Float32)."
+            )
+
+    min_bit = raw["min_bit"]
+    max_bit = raw["max_bit"]
+
+    if min_bit > max_bit:
+        raise ValueError(
+            f"{path}: min_bit darf nicht größer "
+            "als max_bit sein."
+        )
+
+    return RandomBitConfig(
+        seed=seed,
+        min_bit=min_bit,
+        max_bit=max_bit,
+    )
+
+
 def read_config(path, project_root):
     try:
         # utf-8-sig akzeptiert bei Bedarf auch das Windows-UTF-8-BOM.
@@ -196,6 +250,7 @@ def read_config(path, project_root):
             *POSITION_KEYS,
             "value",
             "bit_index",
+            "random_bit",
             "value_mode",
             "seed",
         ),
@@ -227,7 +282,7 @@ def read_config(path, project_root):
     # Das ausgewählte Positionsfeld wird zum Pflichtfeld.
     common_fields = (*common_fields, position_key)
 
-    value = bit_index = value_mode = injection_seed = None
+    value = bit_index = value_mode = injection_seed = random_bit = None
 
     # === Aktivierungsinjektion ===
     if method == "activation_overwrite":
@@ -285,18 +340,48 @@ def read_config(path, project_root):
 
     # === Gewichts-Bitflip-Injektion ===
     else:
-        check_fields(
-            injection,
-            "injection",
-            (*common_fields, "bit_index"),
-        )
-
-        bit_index = injection["bit_index"]
-
-        if type(bit_index) is not int or not 0 <= bit_index < 32:
+        # Genau einer der beiden Bitmodi muss gewählt werden.
+        if ("bit_index" in injection) == ("random_bit" in injection):
             raise ValueError(
-                "injection.bit_index: Erwartet wird für float32 "
-                "eine Ganzzahl von 0 bis 31."
+                "injection: Genau eines der Felder 'bit_index' "
+                "oder 'random_bit' ist erforderlich."
+            )
+
+        # === Feste Bitposition ===
+        if "bit_index" in injection:
+            check_fields(
+                injection,
+                "injection",
+                (*common_fields, "bit_index"),
+            )
+
+            bit_index = injection["bit_index"]
+
+            if type(bit_index) is not int or not 0 <= bit_index <= 31:
+                raise ValueError(
+                    "injection.bit_index: Erwartet wird für Float32 "
+                    "eine Ganzzahl von 0 bis 31."
+                )
+
+        # === Zufällige Bitposition ===
+        else:
+            check_fields(
+                injection,
+                "injection",
+                (*common_fields, "random_bit"),
+            )
+
+            random_bit = read_random_bit_config(
+                injection["random_bit"]
+            )
+
+            # Reproduzierbaren Zufallsgenerator erstellen.
+            generator = random.Random(random_bit.seed)
+
+            # Ein Bit aus dem angegebenen Intervall auswählen.
+            bit_index = generator.randint(
+                random_bit.min_bit,
+                random_bit.max_bit,
             )
 
         position_fields = (
@@ -353,6 +438,7 @@ def read_config(path, project_root):
         value_mode=value_mode,
         injection_seed=injection_seed,
         random_positions=random_positions,
+        random_bit=random_bit,
     )
 
 

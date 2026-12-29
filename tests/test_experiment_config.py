@@ -279,6 +279,94 @@ class ExperimentConfigTests(unittest.TestCase):
                 {"neuron": 12},
             )
 
+    def test_random_bit_is_reproducible_and_independent_of_positions(self):
+        self.config["injection"] = {
+            "method": "weight_bitflip",
+            "layer": "conv1",
+            "random_bit": {
+                "seed": 42,
+                "min_bit": 27,
+                "max_bit": 30,
+            },
+            "random_positions": {
+                "seed": 123,
+                "single_trials": 3,
+            },
+        }
+
+        first = self.parse()
+        second = self.parse()
+
+        # Bei gleichem Seed und Intervall entsteht dasselbe Bit.
+        self.assertEqual(first.bit_index, 27)
+        self.assertEqual(first.bit_index, second.bit_index)
+
+        axis_sizes = {
+            "out_channel": 8,
+            "in_channel": 1,
+            "kernel_row": 3,
+            "kernel_column": 3,
+        }
+
+        first_trials = resolve_trials(first, axis_sizes)
+
+        # Nur den Bit-Seed verändern.
+        self.config["injection"]["random_bit"]["seed"] = 0
+
+        third = self.parse()
+
+        self.assertEqual(third.bit_index, 30)
+
+        # Die Änderung des Bits darf die Positionen nicht beeinflussen.
+        self.assertEqual(
+            first_trials,
+            resolve_trials(third, axis_sizes),
+        )
+
+    def test_random_bit_rejects_invalid_requests(self):
+        self.config["injection"] = {
+            "method": "weight_bitflip",
+            "layer": "conv1",
+            "positions": [
+                {
+                    "out_channel": 0,
+                    "in_channel": 0,
+                    "kernel_row": 0,
+                    "kernel_column": 0,
+                }
+            ],
+        }
+
+        invalid_configs = [
+            {"seed": True, "min_bit": 27, "max_bit": 30},
+            {"seed": 42, "min_bit": -1, "max_bit": 30},
+            {"seed": 42, "min_bit": 27, "max_bit": 32},
+            {"seed": 42, "min_bit": 30, "max_bit": 27},
+            {"seed": 42, "min_bit": 27},
+        ]
+
+        for random_config in invalid_configs:
+            with self.subTest(random_config=random_config):
+                self.config["injection"]["random_bit"] = random_config
+
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "injection.random_bit",
+                ):
+                    self.parse()
+
+        # Ein festes und ein zufälliges Bit gleichzeitig sind unzulässig.
+        self.config["injection"]["random_bit"] = {
+            "seed": 42,
+            "min_bit": 27,
+            "max_bit": 30,
+        }
+
+        self.config["injection"]["bit_index"] = 29
+
+        with self.assertRaisesRegex(ValueError, "Genau eines"):
+            self.parse()
+
 
 if __name__ == "__main__":
     unittest.main()

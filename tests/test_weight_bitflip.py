@@ -309,6 +309,112 @@ class WeightBitflipTests(unittest.TestCase):
             ["0x1f800000", "0x1f800000"],
         )
 
+    def test_random_bit_and_random_positions_are_recorded(self):
+        # === Kontrolliertes Modell erstellen ===
+        model = MODEL_CLASSES["mlp"]()
+
+        with torch.no_grad():
+            for parameter in model.parameters():
+                parameter.zero_()
+
+            model.hidden.weight.fill_(1.0)
+
+        torch.save(
+            {"model_state_dict": model.state_dict()},
+            self.checkpoint,
+        )
+
+        self.configure(
+            "mlp",
+            "hidden",
+            29,
+            [{"out_feature": 0, "in_feature": 0}],
+        )
+
+        # === Zufällige Positionen und Bitposition konfigurieren ===
+        config = json.loads(
+            self.config.read_text(encoding="utf-8")
+        )
+
+        injection = config["injection"]
+
+        injection.pop("bit_index")
+        injection.pop("positions")
+
+        injection["random_bit"] = {
+            "seed": 42,
+            "min_bit": 27,
+            "max_bit": 30,
+        }
+
+        injection["random_positions"] = {
+            "seed": 123,
+            "group_sizes": [1, 2],
+        }
+
+        self.config.write_text(
+            json.dumps(config),
+            encoding="utf-8",
+        )
+
+        # === Konfiguration ohne MNIST prüfen ===
+        with patch.object(run_experiments, "load_dataset") as loader:
+            self.assertEqual(
+                self.run_program("--check-config"),
+                0,
+            )
+
+            loader.assert_not_called()
+
+        # === Experiment ausführen ===
+        dataset = TensorDataset(
+            torch.zeros(2, 1, 28, 28),
+            torch.zeros(2, dtype=torch.long),
+        )
+
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            return_value=dataset,
+        ):
+            self.assertEqual(
+                self.run_program("--output", str(self.output)),
+                0,
+            )
+
+        # === CSV überprüfen ===
+        with self.output.open(encoding="utf-8", newline="") as file:
+            rows = list(csv.DictReader(file))
+
+        self.assertEqual(len(rows), 2)
+
+        for row in rows:
+            self.assertEqual(row["bit_mode"], "random")
+            self.assertEqual(row["bit_seed"], "42")
+            self.assertEqual(row["bit_min"], "27")
+            self.assertEqual(row["bit_max"], "30")
+
+            # Beide Versuche verwenden dasselbe zufällig bestimmte Bit.
+            self.assertEqual(row["bit_index"], "27")
+            self.assertEqual(row["position_seed"], "123")
+
+        self.assertEqual(
+            [int(row["verified_injections"]) for row in rows],
+            [1, 2],
+        )
+
+        # Float32-Wert 1.0:
+        # 0x3f800000 XOR (1 << 27) = 0x37800000
+        self.assertEqual(
+            rows[0]["weight_bits_after"],
+            "0x37800000",
+        )
+
+        self.assertEqual(
+            json.loads(rows[1]["weight_bits_after"]),
+            ["0x37800000", "0x37800000"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

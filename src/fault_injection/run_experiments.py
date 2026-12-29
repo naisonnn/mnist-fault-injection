@@ -127,6 +127,28 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
             else None
         ),
         "bit_index": config.bit_index,
+        "bit_mode": (
+            "random"
+            if config.random_bit is not None
+            else "fixed"
+            if config.method == "weight_bitflip"
+            else None
+        ),
+        "bit_seed": (
+            config.random_bit.seed
+            if config.random_bit is not None
+            else None
+        ),
+        "bit_min": (
+            config.random_bit.min_bit
+            if config.random_bit is not None
+            else None
+        ),
+        "bit_max": (
+            config.random_bit.max_bit
+            if config.random_bit is not None
+            else None
+        ),
         "weight_bits_before": result.get("weight_bits_before"),
         "weight_bits_after": result.get("weight_bits_after"),
         "samples": result["total"],
@@ -227,6 +249,17 @@ def main(argv=None):
                 "Injektionsanzahlen pro Versuch:",
                 [len(group) for group in trials],
             )
+
+            if config.method == "weight_bitflip":
+                print(f"Ausgewählte Bitposition: {config.bit_index}")
+
+                if config.random_bit is not None:
+                    print(
+                        f"Bitbereich: "
+                        f"{config.random_bit.min_bit} bis "
+                        f"{config.random_bit.max_bit} "
+                        f"(Seed: {config.random_bit.seed})"
+                    )
 
             return 0
         
