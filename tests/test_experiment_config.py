@@ -171,6 +171,114 @@ class ExperimentConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Genau eines"):
             self.parse()
 
+    def test_random_single_trials_are_unique_and_reproducible(self):
+        injection = self.config["injection"]
+        injection.pop("positions")
+
+        injection["random_positions"] = {
+            "seed": 42,
+            "single_trials": 10,
+        }
+
+        config = self.parse()
+
+        axis_sizes = {
+            "channel": 2,
+            "row": 3,
+            "column": 3,
+        }
+
+        first = resolve_trials(config, axis_sizes)
+        second = resolve_trials(config, axis_sizes)
+
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 10)
+
+        positions = [group[0] for group in first]
+
+        # Alle Positionen müssen unterschiedlich sein.
+        self.assertEqual(len(set(positions)), 10)
+
+        # Alle Positionen müssen innerhalb des Tensors liegen.
+        for position in positions:
+            for index, size in zip(
+                position,
+                axis_sizes.values(),
+            ):
+                self.assertTrue(0 <= index < size)
+
+    def test_random_group_sizes_are_nested(self):
+        self.config["injection"] = {
+            "method": "weight_bitflip",
+            "layer": "conv1",
+            "bit_index": 29,
+            "random_positions": {
+                "seed": 123,
+                "group_sizes": [1, 3, 7],
+            },
+        }
+
+        config = self.parse()
+
+        axis_sizes = {
+            "out_channel": 8,
+            "in_channel": 1,
+            "kernel_row": 3,
+            "kernel_column": 3,
+        }
+
+        trials = resolve_trials(config, axis_sizes)
+
+        self.assertEqual(
+            [len(group) for group in trials],
+            [1, 3, 7],
+        )
+
+        # Die kleineren Gruppen müssen in der größten enthalten sein.
+        self.assertEqual(trials[0], trials[2][:1])
+        self.assertEqual(trials[1], trials[2][:3])
+
+        # Keine doppelten Positionen innerhalb der größten Gruppe.
+        self.assertEqual(len(set(trials[2])), 7)
+
+    def test_random_positions_reject_invalid_requests(self):
+        injection = self.config["injection"]
+        injection.pop("positions")
+
+        invalid_configs = [
+            {"seed": True, "single_trials": 1},
+            {"seed": 42, "single_trials": 0},
+            {"seed": 42, "group_sizes": [1, 1]},
+            {"seed": 42, "group_sizes": [5, 1]},
+            {"seed": 42, "group_sizes": [0]},
+            {
+                "seed": 42,
+                "single_trials": 1,
+                "group_sizes": [1, 2],
+            },
+        ]
+
+        for random_config in invalid_configs:
+            with self.subTest(random_config=random_config):
+                injection["random_positions"] = random_config
+
+                with self.assertRaises(ValueError):
+                    self.parse()
+
+        # Mehr Positionen anfordern, als die Schicht besitzt.
+        injection["layer"] = "hidden"
+
+        injection["random_positions"] = {
+            "seed": 42,
+            "single_trials": 13,
+        }
+
+        with self.assertRaisesRegex(ValueError, "nur 12"):
+            resolve_trials(
+                self.parse(),
+                {"neuron": 12},
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

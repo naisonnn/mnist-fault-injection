@@ -2,6 +2,7 @@
 
 import json
 import math
+import random
 from dataclasses import dataclass
 from difflib import get_close_matches
 from pathlib import Path
@@ -11,6 +12,18 @@ METHOD_NAMES = ("activation_overwrite", "weight_bitflip")
 ACTIVATION_FIELDS = ("channel", "row", "column", "neuron")
 CONV_WEIGHT_FIELDS = ("out_channel", "in_channel", "kernel_row", "kernel_column")
 LINEAR_WEIGHT_FIELDS = ("out_feature", "in_feature")
+POSITION_KEYS = (
+    "positions",
+    "position_groups",
+    "random_positions",
+)
+
+
+@dataclass(frozen=True)
+class RandomPositionConfig:
+    seed: int
+    single_trials: int | None = None
+    group_sizes: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -27,6 +40,7 @@ class ExperimentConfig:
     position_groups: tuple[tuple[dict[str, int], ...], ...] | None = None
     value_mode: str | None = None
     injection_seed: int | None = None
+    random_positions: RandomPositionConfig | None = None
 
 
 def suggestion(value, allowed):
@@ -56,6 +70,81 @@ def choice(value, path, allowed):
         hint = suggestion(value, allowed) if isinstance(value, str) else ""
         raise ValueError(f"{path}: {value!r} ist nicht erlaubt.{hint} Erlaubt: {', '.join(allowed)}.")
     return value
+
+
+def read_random_position_config(raw):
+    """Liest und überprüft die zufällige Positionsauswahl."""
+
+    path = "injection.random_positions"
+
+    check_fields(
+        raw,
+        path,
+        ("seed",),
+        ("single_trials", "group_sizes"),
+    )
+
+    # === Seed überprüfen ===
+    seed = raw["seed"]
+
+    if type(seed) is not int or not 0 <= seed < 2**64:
+        raise ValueError(
+            f"{path}.seed: Erwartet wird eine Ganzzahl "
+            "von 0 bis 2**64 - 1."
+        )
+
+    # Genau einer der beiden Auswahlmodi muss angegeben werden.
+    if ("single_trials" in raw) == ("group_sizes" in raw):
+        raise ValueError(
+            f"{path}: Genau eines der Felder "
+            "single_trials oder group_sizes ist erforderlich."
+        )
+
+    # === Zufällige Einzelversuche ===
+    if "single_trials" in raw:
+        count = raw["single_trials"]
+
+        if type(count) is not int or count < 1:
+            raise ValueError(
+                f"{path}.single_trials: Erwartet wird "
+                "eine positive Ganzzahl."
+            )
+
+        return RandomPositionConfig(
+            seed=seed,
+            single_trials=count,
+        )
+
+    # === Zufällige Positionsgruppen ===
+    sizes = raw["group_sizes"]
+
+    if (
+        not isinstance(sizes, list)
+        or not sizes
+        or any(
+            type(size) is not int or size < 1
+            for size in sizes
+        )
+    ):
+        raise ValueError(
+            f"{path}.group_sizes: Erwartet wird eine "
+            "nicht leere Liste positiver Ganzzahlen."
+        )
+
+    # Die Injektionsanzahl muss von Versuch zu Versuch steigen.
+    if any(
+        first >= second
+        for first, second in zip(sizes, sizes[1:])
+    ):
+        raise ValueError(
+            f"{path}.group_sizes: Die Anzahlen müssen "
+            "streng aufsteigend sein."
+        )
+
+    return RandomPositionConfig(
+        seed=seed,
+        group_sizes=tuple(sizes),
+    )
 
 
 def read_config(path, project_root):
@@ -103,7 +192,13 @@ def read_config(path, project_root):
         injection,
         "injection",
         common_fields,
-        ("positions", "position_groups", "value", "bit_index", "value_mode", "seed"),
+        (
+            *POSITION_KEYS,
+            "value",
+            "bit_index",
+            "value_mode",
+            "seed",
+        ),
     )
 
     method = choice(injection["method"], "injection.method", METHOD_NAMES)
@@ -113,18 +208,21 @@ def read_config(path, project_root):
         raise ValueError("injection.layer: Erwartet wird ein Schichtname, "
                          "z. B. 'conv1'.")
 
-    # === Positionsmodus bestimmen ===
-    if ("positions" in injection) == ("position_groups" in injection):
+   # === Positionsmodus bestimmen ===
+    selected_keys = [
+        key
+        for key in POSITION_KEYS
+        if key in injection
+    ]
+
+    if len(selected_keys) != 1:
         raise ValueError(
-            "injection: Genau eines der Felder 'positions' "
-            "oder 'position_groups' ist erforderlich."
+            "injection: Genau eines der Felder 'positions', "
+            "'position_groups' oder 'random_positions' "
+            "ist erforderlich."
         )
 
-    position_key = (
-        "position_groups"
-        if "position_groups" in injection
-        else "positions"
-    )
+    position_key = selected_keys[0]
 
     # Das ausgewählte Positionsfeld wird zum Pflichtfeld.
     common_fields = (*common_fields, position_key)
@@ -206,9 +304,10 @@ def read_config(path, project_root):
             *LINEAR_WEIGHT_FIELDS,
         )
 
-    # === Einzelpositionen oder Positionsgruppen einlesen ===
+    # === Injektionspositionen einlesen ===
     positions = ()
     position_groups = None
+    random_positions = None
 
     if position_key == "positions":
         positions = validate_position_list(
@@ -217,7 +316,7 @@ def read_config(path, project_root):
             "injection.positions",
         )
 
-    else:
+    elif position_key == "position_groups":
         groups = injection["position_groups"]
 
         if not isinstance(groups, list) or not groups:
@@ -235,6 +334,11 @@ def read_config(path, project_root):
             for index, group in enumerate(groups, start=1)
         )
 
+    else:
+        random_positions = read_random_position_config(
+            injection["random_positions"]
+        )
+
     return ExperimentConfig(
         model=model,
         checkpoint=project_root / checkpoint,
@@ -248,6 +352,7 @@ def read_config(path, project_root):
         position_groups=position_groups,
         value_mode=value_mode,
         injection_seed=injection_seed,
+        random_positions=random_positions,
     )
 
 
@@ -296,8 +401,85 @@ def resolve_positions(positions, axis_sizes, layer, position_path="injection.pos
     return resolved
 
 
+def unravel_position(flat_index, axis_sizes):
+    """Wandelt einen flachen Index in Tensor-Koordinaten um."""
+    # entspricht Gegenoperation zu Flatten
+
+    coordinates = []
+
+    for size in reversed(tuple(axis_sizes.values())):
+        flat_index, coordinate = divmod(
+            flat_index,
+            size,
+        )
+
+        coordinates.append(coordinate)
+
+    return tuple(reversed(coordinates))
+
+
+def resolve_random_trials(spec, axis_sizes, layer):
+    """Erzeugt reproduzierbare zufällige Injektionsversuche."""
+
+    # === Anzahl verfügbarer Positionen bestimmen ===
+    capacity = math.prod(axis_sizes.values())
+
+    # === Benötigte Anzahl zufälliger Positionen ermitteln ===
+    if spec.single_trials is not None:
+        count = spec.single_trials
+        field = "single_trials"
+
+    else:
+        count = max(spec.group_sizes)
+        field = "group_sizes"
+
+    # Es dürfen nicht mehr Positionen benötigt werden,
+    # als die Schicht tatsächlich besitzt.
+    if count > capacity:
+        raise ValueError(
+            f"injection.random_positions.{field}: "
+            f"{count} Positionen angefordert, "
+            f"für {layer!r} sind nur {capacity} verfügbar."
+        )
+
+    # === Zufällige Positionen ohne Wiederholung auswählen ===
+    generator = random.Random(spec.seed)
+
+    indices = generator.sample(
+        range(capacity),
+        count,
+    )
+
+    # Flache Indizes in die tatsächlichen Koordinaten umwandeln.
+    positions = [
+        unravel_position(index, axis_sizes)
+        for index in indices
+    ]
+
+    # === Unabhängige Einzelversuche ===
+    if spec.single_trials is not None:
+        return [
+            (position,)
+            for position in positions
+        ]
+
+    # === Verschachtelte Mehrfachinjektionen ===
+    return [
+        tuple(positions[:size])
+        for size in spec.group_sizes
+    ]
+
+
 def resolve_trials(config, axis_sizes):
     """Erstellt unabhängige Versuche aus den konfigurierten Positionen."""
+
+    # === Zufällige Injektionspositionen ===
+    if config.random_positions is not None:
+        return resolve_random_trials(
+            config.random_positions,
+            axis_sizes,
+            config.layer,
+        )
 
     # === Bisherige Einzelpositionen ===
     if config.position_groups is None:

@@ -93,6 +93,18 @@ def result_row(config, target, coordinate_group, result, batch_index=None,
         "trial_index": trial_index,
         "injection_count": len(positions),
         "positions": json.dumps(positions),
+        "position_mode": (
+            "random_positions"
+            if config.random_positions is not None
+            else "position_groups"
+            if config.position_groups is not None
+            else "positions"
+        ),
+        "position_seed": (
+            config.random_positions.seed
+            if config.random_positions is not None
+            else None
+        ),
         "batch": batch_index,
         "channel": position.get("channel"),
         "row": position.get("row"),

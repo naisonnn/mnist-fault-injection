@@ -454,6 +454,77 @@ class ActivationOverwriteTests(unittest.TestCase):
             ],
         )
 
+    def test_random_position_groups_are_written_to_csv(self):
+        self.configure(
+            "mlp",
+            "hidden",
+            0.5,
+            [{"neuron": 0}],
+        )
+
+        config = json.loads(
+            self.path.read_text(encoding="utf-8")
+        )
+
+        injection = config["injection"]
+        injection.pop("positions")
+
+        injection["random_positions"] = {
+            "seed": 123,
+            "group_sizes": [1, 3, 5],
+        }
+
+        self.path.write_text(
+            json.dumps(config),
+            encoding="utf-8",
+        )
+
+        # === Konfiguration ohne MNIST prüfen ===
+        with patch.object(run_experiments, "load_dataset") as loader:
+            self.assertEqual(
+                self.run_program("--check-config"),
+                0,
+            )
+
+            loader.assert_not_called()
+
+        # === Versuche ausführen ===
+        with patch.object(
+            run_experiments,
+            "load_dataset",
+            return_value=self.dataset,
+        ):
+            self.assertEqual(
+                self.run_program("--output", str(self.output)),
+                0,
+            )
+
+        rows = self.read_rows()
+
+        self.assertEqual(len(rows), 3)
+
+        self.assertEqual(
+            [int(row["injection_count"]) for row in rows],
+            [1, 3, 5],
+        )
+
+        for row in rows:
+            self.assertEqual(row["position_mode"], "random_positions")
+            self.assertEqual(row["position_seed"], "123")
+
+        positions = [
+            json.loads(row["positions"])
+            for row in rows
+        ]
+
+        self.assertEqual(positions[0], positions[2][:1])
+        self.assertEqual(positions[1], positions[2][:3])
+
+        self.assertEqual(
+            [int(row["injections_attempted"]) for row in rows],
+            [2, 6, 10],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
