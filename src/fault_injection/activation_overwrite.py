@@ -330,32 +330,22 @@ def evaluate_activation_group(target, dataset, coordinate_group):
         f"Zielwert {value:g} ==="
     )
 
-    # === PyTorchFI-Parameter vorbereiten ===
-    dim1 = [position[0] for position in coordinates]
-
-    if len(axis_sizes) == 3:
-        # Faltungs- und Pooling-Schichten
-        dim2 = [position[1] for position in coordinates]
-        dim3 = [position[2] for position in coordinates]
-    else:
-        # Lineare Schichten
-        dim2 = [None] * injection_count
-        dim3 = [None] * injection_count
-
-    # === Fehlermodell erstellen ===
-    faulty_model = injector.declare_neuron_fi(
-        layer_num=[target.layer_index] * injection_count,
-        batch=[BATCH_INDEX] * injection_count,
-        dim1=dim1,
-        dim2=dim2,
-        dim3=dim3,
-        value=[value] * injection_count,
-    )
-
-    # Tensorindizes zum gemeinsamen Auslesen aller Zielpositionen.
+    # === Tensorindizes für vektorisierte Injektion vorbereiten ===
     index_tensors = tuple(
         torch.tensor(axis, dtype=torch.long, device=device)
         for axis in zip(*positions)
+    )
+
+    # === Vektorisierte Injektionsfunktion ===
+    def vectorized_overwrite(module, input_val, output):
+        if injector.get_current_layer() == target.layer_index:
+            output[index_tensors] = value
+
+        injector.updateLayer()
+
+    # === Fehlermodell erstellen ===
+    faulty_model = injector.declare_neuron_fi(
+        function=vectorized_overwrite,
     )
 
     # === Aktivierungen aufzeichnen ===

@@ -6,7 +6,7 @@ from pathlib import Path
 from src.fault_injection.experiment_config import read_config, resolve_positions, resolve_trials
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-EXAMPLE = PROJECT_ROOT / "experiments" / "conv1_positions.json"
+EXAMPLE = Path(__file__).resolve().parent / "fixtures" / "conv1_positions.json"
 
 
 class ExperimentConfigTests(unittest.TestCase):
